@@ -18,21 +18,14 @@
 
 services:
   zookeeper:
-    image: zookeeper:3.9.2
     restart: always
-    healthcheck:
-      # "ruok" -> "imok" once ZooKeeper is serving.
-      test: ["CMD-SHELL", "echo ruok | nc -w 2 localhost 2181 | grep imok"]
-      interval: 5s
-      timeout: 5s
-      retries: 20
+    image: zookeeper:3.9.2
 
   coordinator-server:
     image: apache/fluss:0.9.1-incubating
     command: coordinatorServer
     depends_on:
-      zookeeper:
-        condition: service_healthy
+      - zookeeper
     environment:
       - |
         FLUSS_PROPERTIES=

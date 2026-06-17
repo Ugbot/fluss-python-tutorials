@@ -108,7 +108,7 @@ async def main(bootstrap_servers: str | None = None) -> None:
         await admin.drop_table(table_path, ignore_if_not_exists=True)
         print(f"\nDropped PK table: {table_path}")
     finally:
-        await conn.close()
+        conn.close()  # synchronous
         print("Connection closed")
 
 

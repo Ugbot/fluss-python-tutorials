@@ -92,7 +92,8 @@ async def main(bootstrap_servers: str | None = None) -> None:
         num_buckets = table_info.num_buckets
 
         # --- PUSH: three writer inputs into the same append writer ---
-        writer = (await conn.get_table(table_path)).new_append().create_writer()
+        table = await conn.get_table(table_path)
+        writer = table.new_append().create_writer()
 
         # 1) A pandas DataFrame.
         df = make_events(fake, 300)
@@ -117,9 +118,11 @@ async def main(bootstrap_servers: str | None = None) -> None:
         print(f"Appended and flushed {total_written} events")
 
         # --- PULL: scan the whole log back into a pandas DataFrame ---
-        scanner = await (await conn.get_table(table_path)).new_scan().create_record_batch_log_scanner()
+        scanner = await table.new_scan().create_record_batch_log_scanner()
         scanner.subscribe_buckets({i: fluss.EARLIEST_OFFSET for i in range(num_buckets)})
-        scanned = await scanner.to_pandas()
+        # to_pandas()/to_arrow() are synchronous one-shot reads up to the
+        # current end of the log -- not coroutines.
+        scanned = scanner.to_pandas()
         assert len(scanned) == total_written, (
             f"scanned {len(scanned)} rows, expected {total_written}"
         )
@@ -136,7 +139,7 @@ async def main(bootstrap_servers: str | None = None) -> None:
         await admin.drop_table(table_path, ignore_if_not_exists=True)
         print(f"\nDropped log table: {table_path}")
     finally:
-        await conn.close()
+        conn.close()  # synchronous
         print("Connection closed")
 
 
