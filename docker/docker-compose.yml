@@ -1,0 +1,93 @@
+# Apache Fluss + Jupyter — self-contained tutorial stack.
+#
+# Brings up a single-node Fluss cluster (ZooKeeper + CoordinatorServer +
+# TabletServer) plus a Jupyter Lab container that has the `pyfluss` driver and
+# the dataframe ecosystem (pandas / Polars / DuckDB) preinstalled.
+#
+#   docker compose up -d --build      # or: podman compose up -d --build
+#   open http://localhost:8888        # Jupyter Lab — no token
+#   docker compose down -v            # tear everything down
+#
+# NETWORKING NOTE (important): Fluss `advertised.listeners` publishes ONE
+# address per listener to every client. Because the notebook runs *inside* this
+# compose network (the Jupyter container), the servers advertise their docker
+# service hostnames (coordinator-server / tablet-server), which the Jupyter
+# container resolves over the shared network. The 9123/9124 host port mappings
+# are for inspection only — a client running directly on the host would need the
+# advertised listeners changed to `localhost` instead (see docker/README.md).
+
+services:
+  zookeeper:
+    image: zookeeper:3.9.2
+    restart: always
+    healthcheck:
+      # "ruok" -> "imok" once ZooKeeper is serving.
+      test: ["CMD-SHELL", "echo ruok | nc -w 2 localhost 2181 | grep imok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  coordinator-server:
+    image: apache/fluss:0.9.1-incubating
+    command: coordinatorServer
+    depends_on:
+      zookeeper:
+        condition: service_healthy
+    environment:
+      - |
+        FLUSS_PROPERTIES=
+        zookeeper.address: zookeeper:2181
+        bind.listeners: INTERNAL://coordinator-server:0, CLIENT://coordinator-server:9123
+        advertised.listeners: CLIENT://coordinator-server:9123
+        internal.listener.name: INTERNAL
+        remote.data.dir: /tmp/fluss/remote-data
+    ports:
+      - "9123:9123"
+
+  tablet-server:
+    image: apache/fluss:0.9.1-incubating
+    command: tabletServer
+    depends_on:
+      - coordinator-server
+    environment:
+      - |
+        FLUSS_PROPERTIES=
+        zookeeper.address: zookeeper:2181
+        bind.listeners: INTERNAL://tablet-server:0, CLIENT://tablet-server:9123
+        advertised.listeners: CLIENT://tablet-server:9123
+        internal.listener.name: INTERNAL
+        tablet-server.id: 0
+        kv.snapshot.interval: 0s
+        data.dir: /tmp/fluss/data
+        remote.data.dir: /tmp/fluss/remote-data
+    ports:
+      # Host-side inspection only; in-cluster clients reach it as tablet-server:9123.
+      - "9124:9123"
+    volumes:
+      - shared-tmpfs:/tmp/fluss
+
+  jupyter:
+    build:
+      context: ./jupyter
+    depends_on:
+      - tablet-server
+    environment:
+      # The notebook and example scripts read this to find the cluster.
+      - FLUSS_BOOTSTRAP_SERVERS=coordinator-server:9123
+    ports:
+      - "8888:8888"
+    volumes:
+      - ../notebooks:/home/jovyan/work/notebooks
+      - ../examples:/home/jovyan/work/examples
+    # Token-less Lab so the webview opens straight from the browser.
+    command:
+      - start-notebook.py
+      - --IdentityProvider.token=
+      - --ServerApp.root_dir=/home/jovyan/work
+
+volumes:
+  shared-tmpfs:
+    driver: local
+    driver_opts:
+      type: "tmpfs"
+      device: "tmpfs"

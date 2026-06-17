@@ -1,0 +1,10 @@
+# Fluss Python driver (native binding over the Rust client; Arrow-native).
+# Pulls in pandas>=2.3.1 and pyarrow>=10 transitively.
+pyfluss==0.1.0
+
+# Dataframe ecosystem the tutorial bridges Arrow into (all zero-copy from Arrow).
+polars==1.41.2
+duckdb==1.5.4
+
+# Realistic, randomized demo data — no hardcoded sample rows.
+faker==40.23.0
