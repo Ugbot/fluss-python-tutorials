@@ -12,3 +12,7 @@ duckdb==1.5.4
 
 # Realistic, randomized demo data — no hardcoded sample rows.
 faker==40.23.0
+
+# Machine-learning track: classic ML + plotting for the "glossy" charts.
+scikit-learn==1.9.0
+matplotlib==3.11.0

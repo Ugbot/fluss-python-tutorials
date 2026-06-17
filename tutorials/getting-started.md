@@ -1,7 +1,9 @@
 # Getting Started with Apache Fluss in Python
 
 This is the prose companion to
-[`notebooks/01_getting_started_with_fluss.ipynb`](../notebooks/01_getting_started_with_fluss.ipynb).
+the speedrun [`notebooks/00_quickstart_speedrun.ipynb`](../notebooks/00_quickstart_speedrun.ipynb)
+and the full **Zero → Hero** series (`01`–`10`) indexed in the
+[main README](../README.md#-zero--hero-learning-path).
 Read it first if you want the mental model before running cells, or alongside
 the notebook as a reference.
 
@@ -44,9 +46,10 @@ entry point in `asyncio.run(main())` (see the `examples/` scripts).
 Schemas are ordinary **PyArrow schemas** wrapped in `fluss.Schema`; add
 `primary_keys=[...]` to make a PK table.
 
-## The five sections of the notebook
+## The five sections of the speedrun notebook
 
-The notebook walks a **push → pull → push → pull** story:
+The speedrun walks a **push → pull → push → pull** story (the numbered series
+then unpacks each idea in depth):
 
 - **A · Connect.** Build a `Config`, open a `FlussConnection`, get an `admin`
   handle. The address comes from `FLUSS_BOOTSTRAP_SERVERS` (the compose stack

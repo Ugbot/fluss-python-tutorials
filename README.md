@@ -15,8 +15,8 @@ Spark, and (via the new native clients) Python, Rust, and C++.
 ## 🚀 Quickstart — the whole thing in one command
 
 The tutorial ships with a Docker/Podman stack: a single-node Fluss cluster plus
-a Jupyter Lab with the `pyfluss` driver and the pandas / Polars / DuckDB stack
-preinstalled.
+a Jupyter Lab with the `pyfluss` driver and the full data stack
+(pandas / Polars / DuckDB / scikit-learn / matplotlib) preinstalled.
 
 ```bash
 git clone https://github.com/Ugbot/fluss-python-tutorials.git
@@ -25,22 +25,60 @@ docker compose up -d --build        # or: podman compose up -d --build
 ```
 
 Then open **<http://localhost:8888>** (no token) and run
-`work/notebooks/01_getting_started_with_fluss.ipynb`.
+the **speedrun** notebook `work/notebooks/00_quickstart_speedrun.ipynb`, then work
+through the numbered series below.
 
 Tear down with `docker compose down -v`. Full details, ports, and the
 networking notes are in [`docker/README.md`](docker/README.md).
 
 ---
 
-## 📓 What's in this repo
+## 🧭 Zero → Hero learning path
 
-| Path | What it is |
-| --- | --- |
-| [`notebooks/01_getting_started_with_fluss.ipynb`](notebooks/01_getting_started_with_fluss.ipynb) | The guided tutorial: **A** connect → **B** push events to a log table → **C** pull into pandas/Polars/DuckDB → **D** aggregate & upsert to a primary-key table → **E** point-lookup + a push→pull→push→pull loop |
-| [`examples/log_table_quickstart.py`](examples/log_table_quickstart.py) | Standalone script: append-only ingest + scan-back |
-| [`examples/pk_table_quickstart.py`](examples/pk_table_quickstart.py) | Standalone script: upsert + lookup + partial update + delete |
-| [`tutorials/getting-started.md`](tutorials/getting-started.md) | Prose companion to the notebook |
-| [`docker/`](docker/) | The compose stack + Jupyter image |
+A guided, progressive series of Jupyter notebooks. Start at the speedrun for the
+10-minute tour, then climb the path. Every notebook runs against the live
+cluster with the real `pyfluss` driver, has Mermaid diagrams + documentation
+links in its explainer cells, and generates all its data with Faker.
+
+```mermaid
+flowchart LR
+    S[00 · Speedrun] --> A
+    subgraph Z["Zero → One — foundations"]
+        A[01 · What is Fluss?] --> B[02 · Log tables] --> C[03 · Primary-key tables] --> D[04 · DataFrames & Arrow]
+    end
+    subgraph H["One → Hundred — scaling"]
+        E[05 · Streaming & polling] --> F[06 · Partitions & buckets] --> G[07 · Projection & performance]
+    end
+    subgraph T["Applied tracks"]
+        T1[08 · Data Ops] 
+        T2[09 · Machine Learning]
+        T3[10 · Real-time app]
+    end
+    D --> E
+    G --> T1 & T2 & T3
+```
+
+| # | Notebook | You'll learn |
+| --- | --- | --- |
+| 00 | [`00_quickstart_speedrun.ipynb`](notebooks/00_quickstart_speedrun.ipynb) | The 10-minute tour: connect → push → pull → upsert → loop |
+| | **Zero → One — foundations** | |
+| 01 | [`01_what_is_fluss.ipynb`](notebooks/01_what_is_fluss.ipynb) | What Fluss is, the architecture, log vs primary-key tables |
+| 02 | [`02_log_tables.ipynb`](notebooks/02_log_tables.ipynb) | Append-only streams: write three ways, offsets, scan back |
+| 03 | [`03_primary_key_tables.ipynb`](notebooks/03_primary_key_tables.ipynb) | Mutable state: upsert, lookup, delete, partial updates |
+| 04 | [`04_dataframes_and_arrow.ipynb`](notebooks/04_dataframes_and_arrow.ipynb) | The Arrow bridge: zero-copy to pandas, Polars, DuckDB |
+| | **One → Hundred — scaling** | |
+| 05 | [`05_streaming_and_polling.ipynb`](notebooks/05_streaming_and_polling.ipynb) | Continuous polling, offsets, incremental consumption |
+| 06 | [`06_partitioning_and_buckets.ipynb`](notebooks/06_partitioning_and_buckets.ipynb) | Scaling out with buckets and partitions |
+| 07 | [`07_projection_and_performance.ipynb`](notebooks/07_projection_and_performance.ipynb) | Projection pushdown + real benchmarks (matplotlib) |
+| | **Applied tracks — pick your adventure** | |
+| 08 | [`08_track_data_operations.ipynb`](notebooks/08_track_data_operations.ipynb) | **Data Ops:** a bronze → silver → gold medallion pipeline |
+| 09 | [`09_track_machine_learning.ipynb`](notebooks/09_track_machine_learning.ipynb) | **ML Ops:** Fluss as a feature store + scikit-learn training & inference |
+| 10 | [`10_track_general_realtime_app.ipynb`](notebooks/10_track_general_realtime_app.ipynb) | **Real-time app:** a live leaderboard |
+
+Plus standalone scripts: [`examples/log_table_quickstart.py`](examples/log_table_quickstart.py)
+and [`examples/pk_table_quickstart.py`](examples/pk_table_quickstart.py); a prose
+companion in [`tutorials/getting-started.md`](tutorials/getting-started.md); and
+the [`docker/`](docker/) stack.
 
 Everything uses the **real** [`pyfluss`](https://clients.fluss.apache.org/)
 driver against a real cluster — no mocks, no stubs. Demo data is generated with
