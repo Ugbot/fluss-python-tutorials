@@ -62,6 +62,8 @@ services:
   jupyter:
     build:
       context: ./jupyter
+    # Tag the built image so the `serving` service can reuse it without rebuilding.
+    image: fluss-tutorial-notebook:latest
     depends_on:
       - tablet-server
     environment:
@@ -72,11 +74,36 @@ services:
     volumes:
       - ../notebooks:/home/jovyan/work/notebooks
       - ../examples:/home/jovyan/work/examples
+      - ../serving:/home/jovyan/work/serving
     # Token-less Lab so the webview opens straight from the browser.
     command:
       - start-notebook.py
       - --IdentityProvider.token=
       - --ServerApp.root_dir=/home/jovyan/work
+
+  # FastAPI serving layer over Fluss: REST + WebSocket + a mini web dashboard.
+  # Reuses the notebook image (which has fastapi + uvicorn). It self-creates its
+  # tables and runs a small built-in producer so the dashboard has live data.
+  serving:
+    image: fluss-tutorial-notebook:latest
+    depends_on:
+      - jupyter
+      - tablet-server
+    environment:
+      - FLUSS_BOOTSTRAP_SERVERS=coordinator-server:9123
+      - SERVING_FEED=synthetic   # set to "coinbase" to feed from the live Coinbase stream
+    ports:
+      - "8000:8000"
+    volumes:
+      - ../serving:/home/jovyan/work/serving
+    working_dir: /home/jovyan/work
+    command:
+      - uvicorn
+      - serving.app:app
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8000"
 
 volumes:
   shared-tmpfs:

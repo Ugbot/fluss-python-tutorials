@@ -55,11 +55,13 @@ flowchart LR
         T3[10 · Real-time app]
     end
     subgraph R["Real-world data · Coinbase"]
-        R1[11 · REST ingest] --> R2[12 · Live stream] --> R3[13 · Analytics + ML]
+        R1[11 · REST ingest] --> R2[12 · Live stream] --> R3[13 · Analytics + ML] --> R4[14 · Log + live OHLC]
     end
+    SERVE[15 · FastAPI serving<br/>REST + WebSocket]
     D --> E
     G --> T1 & T2 & T3
     T3 --> R1
+    R4 --> SERVE
 ```
 
 | # | Notebook | You'll learn |
@@ -82,8 +84,28 @@ flowchart LR
 | 11 | [`11_coinbase_rest_ingest.ipynb`](notebooks/11_coinbase_rest_ingest.ipynb) | Ingest real OHLCV candles from the Coinbase REST API, then analyze & chart |
 | 12 | [`12_coinbase_streaming.ipynb`](notebooks/12_coinbase_streaming.ipynb) | Stream **live trades** from the Coinbase WebSocket feed into Fluss |
 | 13 | [`13_coinbase_analytics_ml.ipynb`](notebooks/13_coinbase_analytics_ml.ipynb) | Crypto analytics + an ML price-direction model on real candles |
+| 14 | [`14_log_and_live_ohlc.ipynb`](notebooks/14_log_and_live_ohlc.ipynb) | **Capstone:** one live stream → an append-only **log** + continuously-upserted **OHLC candles** & **ticker** PK tables, with a hand-drawn candlestick chart |
+| | **Serving layer — FastAPI over Fluss** | |
+| 15 | [`15_serving_with_fastapi.ipynb`](notebooks/15_serving_with_fastapi.ipynb) | Serve Fluss over HTTP: **REST** (PK lookup + log tail) and a **WebSocket** stream, demonstrated against the live serving app |
 
-> 💡 Notebooks 11–13 hit the **live Coinbase public API** (no key required) — they need an internet connection and their results vary with the market.
+> 💡 Notebooks 11–14 hit the **live Coinbase public API** (no key required) — they need an internet connection and their results vary with the market.
+
+## 🌐 Serving layer & mini dashboard
+
+The [`serving/`](serving/) directory is a [FastAPI](https://fastapi.tiangolo.com/)
+app that puts an HTTP/WebSocket layer over Fluss — the "front end" half of the
+stack. The compose stack runs it automatically:
+
+```bash
+cd docker && docker compose up -d --build   # starts the cluster, Jupyter, AND the serving app
+open http://localhost:8000                   # live dashboard: ticker cards, trade tape, price sparkline
+```
+
+It exposes **REST** endpoints backed by PK lookups (`/api/ticker/{p}`) and log
+scans (`/api/trades/{p}`), plus a **WebSocket** (`/api/ws/trades/{p}`) that
+streams new trades straight off a Fluss log. A built-in producer feeds synthetic
+market data by default (`SERVING_FEED=coinbase` switches it to the live feed).
+Details in [`serving/README.md`](serving/README.md).
 
 Plus standalone scripts: [`examples/log_table_quickstart.py`](examples/log_table_quickstart.py)
 and [`examples/pk_table_quickstart.py`](examples/pk_table_quickstart.py); a prose

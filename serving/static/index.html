@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Fluss Live Tape</title>
+<style>
+  :root {
+    --bg: #0a0e14;
+    --panel: #121821;
+    --panel-2: #161e29;
+    --border: #233040;
+    --text: #e6edf3;
+    --muted: #8b98a9;
+    --accent: #4ea1ff;
+    --buy: #2ecc71;
+    --sell: #ff5c6c;
+    --good: #2ecc71;
+    --bad: #ff5c6c;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", "Fira Code", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background: radial-gradient(1200px 700px at 80% -10%, #15202e 0%, var(--bg) 55%);
+    color: var(--text);
+    -webkit-font-smoothing: antialiased;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    padding: 18px 28px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(10, 14, 20, 0.6);
+    backdrop-filter: blur(8px);
+    position: sticky;
+    top: 0;
+    z-index: 10;
+  }
+  .brand {
+    font-weight: 700;
+    font-size: 18px;
+    letter-spacing: 0.3px;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .brand .logo {
+    width: 26px; height: 26px; border-radius: 7px;
+    background: linear-gradient(135deg, var(--accent), #8b5cff);
+    box-shadow: 0 0 18px rgba(78, 161, 255, 0.5);
+  }
+  .brand small { color: var(--muted); font-weight: 500; font-size: 12px; }
+  .spacer { flex: 1; }
+  select {
+    background: var(--panel-2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 9px 14px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    outline: none;
+    transition: border-color 0.15s;
+  }
+  select:hover { border-color: var(--accent); }
+  .status {
+    display: flex; align-items: center; gap: 8px;
+    font-size: 13px; color: var(--muted);
+    font-family: var(--mono);
+  }
+  .dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: var(--muted);
+    box-shadow: 0 0 0 0 rgba(46, 204, 113, 0.6);
+  }
+  .dot.live {
+    background: var(--good);
+    animation: pulse 1.8s infinite;
+  }
+  .dot.down { background: var(--bad); }
+  @keyframes pulse {
+    0%   { box-shadow: 0 0 0 0 rgba(46, 204, 113, 0.55); }
+    70%  { box-shadow: 0 0 0 9px rgba(46, 204, 113, 0); }
+    100% { box-shadow: 0 0 0 0 rgba(46, 204, 113, 0); }
+  }
+  main {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 26px 28px 60px;
+  }
+  .cards {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 16px;
+    margin-bottom: 24px;
+  }
+  .card {
+    background: linear-gradient(180deg, var(--panel) 0%, var(--panel-2) 100%);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 18px 20px;
+    position: relative;
+    overflow: hidden;
+  }
+  .card .label {
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.8px;
+    color: var(--muted);
+    margin-bottom: 8px;
+  }
+  .card .value {
+    font-family: var(--mono);
+    font-size: 26px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    transition: color 0.4s;
+  }
+  .card.last .value { font-size: 30px; }
+  .flash-up { color: var(--good) !important; }
+  .flash-down { color: var(--bad) !important; }
+  .grid2 {
+    display: grid;
+    grid-template-columns: 1.4fr 1fr;
+    gap: 20px;
+  }
+  @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } }
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    overflow: hidden;
+  }
+  .panel h2 {
+    margin: 0;
+    padding: 14px 18px;
+    font-size: 14px;
+    font-weight: 600;
+    border-bottom: 1px solid var(--border);
+    color: var(--muted);
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .panel h2 .meta { font-size: 12px; text-transform: none; letter-spacing: 0; }
+  #spark { display: block; width: 100%; height: 180px; }
+  .tape {
+    max-height: 460px;
+    overflow-y: auto;
+  }
+  .tape table { width: 100%; border-collapse: collapse; }
+  .tape th {
+    position: sticky; top: 0;
+    background: var(--panel-2);
+    color: var(--muted);
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    text-align: right;
+    padding: 9px 16px;
+    font-weight: 600;
+  }
+  .tape th:first-child { text-align: left; }
+  .tape td {
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 13px;
+    text-align: right;
+    padding: 7px 16px;
+    border-top: 1px solid rgba(35, 48, 64, 0.5);
+  }
+  .tape td:first-child { text-align: left; color: var(--muted); }
+  .tape tr.new { animation: rowIn 0.5s ease; }
+  @keyframes rowIn {
+    from { background: rgba(78, 161, 255, 0.16); }
+    to   { background: transparent; }
+  }
+  .side-buy { color: var(--buy); font-weight: 600; }
+  .side-sell { color: var(--sell); font-weight: 600; }
+  .empty { padding: 28px; text-align: center; color: var(--muted); font-size: 14px; }
+  .tape::-webkit-scrollbar { width: 8px; }
+  .tape::-webkit-scrollbar-thumb { background: var(--border); border-radius: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="logo"></span>
+    Fluss Live Tape <small>serving layer over Apache Fluss</small>
+  </div>
+  <div class="spacer"></div>
+  <select id="product" aria-label="Select product"></select>
+  <div class="status">
+    <span class="dot" id="dot"></span>
+    <span id="status-text">connecting</span>
+  </div>
+</header>
+
+<main>
+  <div class="cards">
+    <div class="card last">
+      <div class="label">Last Price</div>
+      <div class="value" id="last_price">--</div>
+    </div>
+    <div class="card">
+      <div class="label">Best Bid</div>
+      <div class="value" id="best_bid">--</div>
+    </div>
+    <div class="card">
+      <div class="label">Best Ask</div>
+      <div class="value" id="best_ask">--</div>
+    </div>
+    <div class="card">
+      <div class="label">Volume</div>
+      <div class="value" id="volume">--</div>
+    </div>
+  </div>
+
+  <div class="grid2">
+    <div class="panel">
+      <h2>Price <span class="meta" id="spark-meta">last 60 ticks</span></h2>
+      <canvas id="spark" width="700" height="180"></canvas>
+    </div>
+    <div class="panel">
+      <h2>Live Tape <span class="meta" id="tape-meta"></span></h2>
+      <div class="tape">
+        <table>
+          <thead>
+            <tr><th>Time</th><th>Price</th><th>Size</th><th>Side</th></tr>
+          </thead>
+          <tbody id="tape-body">
+            <tr><td colspan="4" class="empty">waiting for trades...</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</main>
+
+<script>
+"use strict";
+
+const MAX_SPARK = 60;
+const MAX_TAPE = 60;
+
+const els = {
+  product: document.getElementById("product"),
+  dot: document.getElementById("dot"),
+  statusText: document.getElementById("status-text"),
+  last_price: document.getElementById("last_price"),
+  best_bid: document.getElementById("best_bid"),
+  best_ask: document.getElementById("best_ask"),
+  volume: document.getElementById("volume"),
+  spark: document.getElementById("spark"),
+  tapeBody: document.getElementById("tape-body"),
+  tapeMeta: document.getElementById("tape-meta"),
+};
+
+let currentProduct = null;
+let ws = null;
+let tickerTimer = null;
+let sparkPoints = [];
+let prevLast = null;
+let tradeCount = 0;
+
+function fmt(n, dp = 2) {
+  if (n === null || n === undefined || Number.isNaN(n)) return "--";
+  return Number(n).toLocaleString(undefined, {
+    minimumFractionDigits: dp,
+    maximumFractionDigits: dp,
+  });
+}
+
+function setStatus(state) {
+  els.dot.className = "dot" + (state === "live" ? " live" : state === "down" ? " down" : "");
+  els.statusText.textContent =
+    state === "live" ? "live" : state === "down" ? "disconnected" : "connecting";
+}
+
+function flashValue(el, dir) {
+  const cls = dir > 0 ? "flash-up" : "flash-down";
+  el.classList.remove("flash-up", "flash-down");
+  // reflow to restart the transition
+  void el.offsetWidth;
+  el.classList.add(cls);
+}
+
+async function loadProducts() {
+  try {
+    const res = await fetch("/api/products");
+    const data = await res.json();
+    const products = data.products || [];
+    els.product.innerHTML = "";
+    products.forEach((p) => {
+      const opt = document.createElement("option");
+      opt.value = p;
+      opt.textContent = p;
+      els.product.appendChild(opt);
+    });
+    if (products.length) selectProduct(products[0]);
+  } catch (e) {
+    setStatus("down");
+  }
+}
+
+function selectProduct(p) {
+  if (p === currentProduct) return;
+  currentProduct = p;
+  sparkPoints = [];
+  prevLast = null;
+  tradeCount = 0;
+  els.tapeBody.innerHTML =
+    '<tr><td colspan="4" class="empty">waiting for trades...</td></tr>';
+  els.tapeMeta.textContent = "";
+  drawSpark();
+  startTicker();
+  openSocket();
+}
+
+async function pollTicker() {
+  if (!currentProduct) return;
+  try {
+    const res = await fetch("/api/ticker/" + encodeURIComponent(currentProduct));
+    if (res.status === 404) return;
+    if (!res.ok) return;
+    const t = await res.json();
+    const last = Number(t.last_price);
+    if (prevLast !== null && last !== prevLast) {
+      flashValue(els.last_price, last - prevLast);
+    }
+    prevLast = last;
+    els.last_price.textContent = fmt(last);
+    els.best_bid.textContent = fmt(t.best_bid);
+    els.best_ask.textContent = fmt(t.best_ask);
+    els.volume.textContent = fmt(t.volume, 2);
+  } catch (e) {
+    /* transient -- keep last values */
+  }
+}
+
+function startTicker() {
+  if (tickerTimer) clearInterval(tickerTimer);
+  pollTicker();
+  tickerTimer = setInterval(pollTicker, 1000);
+}
+
+function openSocket() {
+  if (ws) {
+    try { ws.onclose = null; ws.close(); } catch (e) {}
+    ws = null;
+  }
+  const proto = location.protocol === "https:" ? "wss" : "ws";
+  const url = `${proto}://${location.host}/api/ws/trades/${encodeURIComponent(currentProduct)}`;
+  const product = currentProduct;
+  ws = new WebSocket(url);
+
+  ws.onopen = () => setStatus("live");
+  ws.onclose = () => {
+    setStatus("down");
+    // Reconnect only if we are still on the same product.
+    if (product === currentProduct) {
+      setTimeout(() => { if (product === currentProduct) openSocket(); }, 1500);
+    }
+  };
+  ws.onerror = () => setStatus("down");
+  ws.onmessage = (ev) => {
+    let trade;
+    try { trade = JSON.parse(ev.data); } catch (e) { return; }
+    if (trade.product_id !== currentProduct) return;
+    addTrade(trade);
+    pushSpark(Number(trade.price));
+  };
+}
+
+function addTrade(trade) {
+  if (tradeCount === 0) els.tapeBody.innerHTML = "";
+  tradeCount++;
+  const tr = document.createElement("tr");
+  tr.className = "new";
+  const t = trade.ts ? new Date(trade.ts) : new Date();
+  const time = t.toLocaleTimeString(undefined, { hour12: false }) +
+    "." + String(t.getMilliseconds()).padStart(3, "0");
+  const sideClass = trade.side === "buy" ? "side-buy" : "side-sell";
+  tr.innerHTML =
+    `<td>${time}</td>` +
+    `<td>${fmt(trade.price)}</td>` +
+    `<td>${fmt(trade.size, 4)}</td>` +
+    `<td class="${sideClass}">${trade.side}</td>`;
+  els.tapeBody.prepend(tr);
+  while (els.tapeBody.childElementCount > MAX_TAPE) {
+    els.tapeBody.removeChild(els.tapeBody.lastElementChild);
+  }
+  els.tapeMeta.textContent = `${tradeCount} trades`;
+}
+
+function pushSpark(price) {
+  if (!Number.isFinite(price)) return;
+  sparkPoints.push(price);
+  if (sparkPoints.length > MAX_SPARK) sparkPoints.shift();
+  drawSpark();
+}
+
+function drawSpark() {
+  const canvas = els.spark;
+  const ctx = canvas.getContext("2d");
+  const ratio = window.devicePixelRatio || 1;
+  const cssW = canvas.clientWidth || 700;
+  const cssH = canvas.clientHeight || 180;
+  if (canvas.width !== cssW * ratio || canvas.height !== cssH * ratio) {
+    canvas.width = cssW * ratio;
+    canvas.height = cssH * ratio;
+  }
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  ctx.clearRect(0, 0, cssW, cssH);
+
+  if (sparkPoints.length < 2) return;
+
+  const pad = 14;
+  const min = Math.min(...sparkPoints);
+  const max = Math.max(...sparkPoints);
+  const range = max - min || 1;
+  const w = cssW - pad * 2;
+  const h = cssH - pad * 2;
+  const n = sparkPoints.length;
+  const x = (i) => pad + (i / (n - 1)) * w;
+  const y = (v) => pad + (1 - (v - min) / range) * h;
+
+  const up = sparkPoints[n - 1] >= sparkPoints[0];
+  const stroke = up ? "#2ecc71" : "#ff5c6c";
+
+  // Filled area under the line.
+  const grad = ctx.createLinearGradient(0, pad, 0, cssH);
+  grad.addColorStop(0, up ? "rgba(46,204,113,0.28)" : "rgba(255,92,108,0.28)");
+  grad.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.beginPath();
+  ctx.moveTo(x(0), y(sparkPoints[0]));
+  for (let i = 1; i < n; i++) ctx.lineTo(x(i), y(sparkPoints[i]));
+  ctx.lineTo(x(n - 1), cssH - pad);
+  ctx.lineTo(x(0), cssH - pad);
+  ctx.closePath();
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  // The line.
+  ctx.beginPath();
+  ctx.moveTo(x(0), y(sparkPoints[0]));
+  for (let i = 1; i < n; i++) ctx.lineTo(x(i), y(sparkPoints[i]));
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = stroke;
+  ctx.lineJoin = "round";
+  ctx.stroke();
+
+  // Last-point marker.
+  ctx.beginPath();
+  ctx.arc(x(n - 1), y(sparkPoints[n - 1]), 3.2, 0, Math.PI * 2);
+  ctx.fillStyle = stroke;
+  ctx.fill();
+}
+
+els.product.addEventListener("change", (e) => selectProduct(e.target.value));
+window.addEventListener("resize", drawSpark);
+
+setStatus("connecting");
+loadProducts();
+</script>
+</body>
+</html>

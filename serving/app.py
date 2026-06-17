@@ -1,0 +1,311 @@
+"""FastAPI serving layer over Apache Fluss.
+
+This is a synchronous-uvicorn ASGI app (its own event loop, separate from the
+Jupyter kernel) that exposes a small REST + WebSocket API and a static
+dashboard on top of two Fluss tables defined by the serving contract:
+
+* ``fluss.serving_trades`` -- an append-only log of individual trades.
+* ``fluss.serving_ticker`` -- a primary-key table of per-product rolling state.
+
+On startup the app connects to Fluss with retry/backoff, creates both tables
+(idempotently), waits for bucket leaders and launches a background producer
+(synthetic by default, Coinbase optionally) that keeps the tables fed. Run it
+with::
+
+    uvicorn serving.app:app --app-dir . --host 0.0.0.0 --port 8000
+
+See ``serving/README.md`` for the full endpoint table and architecture.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import pyarrow as pa
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+
+import fluss
+
+from serving import producer
+from serving.producer import (
+    BUCKET_COUNT,
+    TICKER_PATH,
+    TRADES_PATH,
+)
+
+# Resolve static assets relative to this file so the app works from any CWD.
+HERE = Path(__file__).resolve().parent
+STATIC_DIR = HERE / "static"
+INDEX_HTML = STATIC_DIR / "index.html"
+
+
+# --------------------------------------------------------------------------- #
+# Helpers shared by the REST and WebSocket handlers.
+# --------------------------------------------------------------------------- #
+
+
+def _iso(value: Any) -> str | None:
+    """Render a timestamp-ish value as an ISO 8601 string (UTC-aware)."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        # pyarrow scalars / pandas Timestamps both expose as_py / to_pydatetime.
+        as_py = getattr(value, "as_py", None)
+        if callable(as_py):
+            value = as_py()
+        if isinstance(value, datetime):
+            dt = value
+        else:
+            return str(value)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.isoformat()
+
+
+def _trade_from_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Normalise a trades-table row (Arrow ``to_pylist`` dict) into JSON shape."""
+    return {
+        "trade_id": int(row["trade_id"]),
+        "product_id": row["product_id"],
+        "price": float(row["price"]),
+        "size": float(row["size"]),
+        "side": row["side"],
+        "ts": _iso(row["ts"]),
+    }
+
+
+async def _read_trades(
+    app: FastAPI, product_id: str, limit: int
+) -> list[dict[str, Any]]:
+    """Scan the trades log tail, filter by product, return the newest ``limit`` rows.
+
+    The producer appends continuously, so we must NOT chase a moving end:
+    ``to_arrow`` / draining "until empty" would never terminate. Instead we
+    snapshot the current latest offsets, subscribe a *bounded* window before
+    them, and read exactly that fixed slice. The blocking ``poll_arrow`` calls
+    run in a worker thread so the event loop stays responsive.
+    """
+    table = app.state.trades_table
+    admin = app.state.admin
+    num_buckets = app.state.num_buckets
+
+    # Snapshot the end of the log so the read is bounded and deterministic.
+    latest = await admin.list_offsets(
+        TRADES_PATH,
+        bucket_ids=list(range(num_buckets)),
+        offset_spec=fluss.OffsetSpec.latest(),
+    )
+    # Read at most WINDOW records per bucket before the snapshot end -- plenty to
+    # surface the newest `limit` trades for any one product.
+    window = max(limit * 20, 200)
+    starts = {b: max(0, off - window) for b, off in latest.items()}
+    expected = sum(off - starts[b] for b, off in latest.items())
+    if expected <= 0:
+        return []
+
+    scanner = await table.new_scan().create_record_batch_log_scanner()
+    scanner.subscribe_buckets(starts)
+
+    collected: list[dict[str, Any]] = []
+    try:
+        read = 0
+        polls = 0
+        # Terminates: `expected` is finite, and the poll cap is a safety net.
+        while read < expected and polls < 50:
+            polls += 1
+            batch = await asyncio.to_thread(scanner.poll_arrow, 300)
+            if batch is None or batch.num_rows == 0:
+                continue
+            read += batch.num_rows
+            for row in batch.to_pylist():
+                if row.get("product_id") == product_id:
+                    collected.append(_trade_from_row(row))
+    finally:
+        for b in starts:
+            with contextlib.suppress(Exception):
+                scanner.unsubscribe(b)
+
+    collected.sort(key=lambda r: (r["ts"] or "", r["trade_id"]), reverse=True)
+    return collected[:limit]
+
+
+# --------------------------------------------------------------------------- #
+# Lifespan: connect, create tables, start producer, tear down cleanly.
+# --------------------------------------------------------------------------- #
+
+
+@contextlib.asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Manage the Fluss connection and the background producer task."""
+    bootstrap = producer.get_bootstrap()
+    feed = producer.get_feed()
+    products = producer.get_products()
+
+    # Connect with retry -- the cluster may still be starting.
+    conn = await producer.connect_with_retry(bootstrap)
+    admin = conn.get_admin()  # sync
+    await producer.ensure_tables(admin, recreate=False)
+
+    trades_table = await conn.get_table(TRADES_PATH)
+    ticker_table = await conn.get_table(TICKER_PATH)
+    trades_info = await admin.get_table_info(TRADES_PATH)
+
+    app.state.conn = conn
+    app.state.admin = admin
+    app.state.trades_table = trades_table
+    app.state.ticker_table = ticker_table
+    app.state.num_buckets = trades_info.num_buckets or BUCKET_COUNT
+    app.state.bootstrap = bootstrap
+    app.state.feed = feed
+    app.state.products = products
+    # A single shared lookuper is fine for concurrent reads.
+    app.state.ticker_lookuper = ticker_table.new_lookup().create_lookuper()
+
+    stop_event = asyncio.Event()
+    app.state.stop_event = stop_event
+    producer_task = asyncio.create_task(
+        producer.make_feed_task(
+            conn, feed=feed, products=products, stop_event=stop_event
+        ),
+        name="serving-producer",
+    )
+    app.state.producer_task = producer_task
+
+    try:
+        yield
+    finally:
+        stop_event.set()
+        producer_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await producer_task
+        conn.close()  # sync
+
+
+app = FastAPI(title="Fluss Serving Layer", version="1.0.0", lifespan=lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+# --------------------------------------------------------------------------- #
+# Static dashboard.
+# --------------------------------------------------------------------------- #
+
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+@app.get("/", include_in_schema=False)
+async def index() -> FileResponse:
+    """Serve the single-page dashboard."""
+    return FileResponse(str(INDEX_HTML))
+
+
+# --------------------------------------------------------------------------- #
+# REST API.
+# --------------------------------------------------------------------------- #
+
+
+@app.get("/api/health")
+async def health() -> dict[str, Any]:
+    """Liveness probe plus the configured bootstrap and product universe."""
+    return {
+        "status": "ok",
+        "bootstrap": getattr(app.state, "bootstrap", producer.get_bootstrap()),
+        "products": list(getattr(app.state, "products", producer.get_products())),
+    }
+
+
+@app.get("/api/products")
+async def products() -> dict[str, Any]:
+    """Return the product universe served by the producer."""
+    return {"products": list(getattr(app.state, "products", producer.get_products()))}
+
+
+@app.get("/api/ticker/{product}")
+async def ticker(product: str) -> JSONResponse:
+    """Look up the current ticker row for ``product`` (404 if unknown)."""
+    lookuper = app.state.ticker_lookuper
+    row = await lookuper.lookup({"product_id": product})
+    if row is None:
+        raise HTTPException(status_code=404, detail=f"unknown product '{product}'")
+    return JSONResponse(
+        {
+            "product_id": row["product_id"],
+            "last_price": float(row["last_price"]),
+            "best_bid": float(row["best_bid"]),
+            "best_ask": float(row["best_ask"]),
+            "volume": float(row["volume"]),
+            "last_ts": _iso(row["last_ts"]),
+        }
+    )
+
+
+@app.get("/api/trades/{product}")
+async def trades(
+    product: str,
+    limit: int = Query(default=50, ge=1, le=1000),
+) -> dict[str, Any]:
+    """Return the newest ``limit`` trades for ``product`` (newest first)."""
+    rows = await _read_trades(app, product, limit)
+    return {"product_id": product, "trades": rows}
+
+
+# --------------------------------------------------------------------------- #
+# WebSocket: stream only NEW trades for a product.
+# --------------------------------------------------------------------------- #
+
+
+@app.websocket("/api/ws/trades/{product}")
+async def ws_trades(websocket: WebSocket, product: str) -> None:
+    """Stream new trades for ``product`` as they arrive.
+
+    The scanner subscribes at the *latest* offsets so only trades produced after
+    the socket opens are sent. ``poll_arrow`` is blocking, so it runs in a worker
+    thread to keep the event loop free.
+    """
+    await websocket.accept()
+
+    table = app.state.trades_table
+    admin = app.state.admin
+    num_buckets = app.state.num_buckets
+    bucket_ids = list(range(num_buckets))
+
+    scanner = None
+    try:
+        scanner = await table.new_scan().create_record_batch_log_scanner()
+        latest = await admin.list_offsets(
+            TRADES_PATH, bucket_ids=bucket_ids, offset_spec=fluss.OffsetSpec.latest()
+        )
+        scanner.subscribe_buckets(latest)
+
+        while True:
+            batch = await asyncio.to_thread(scanner.poll_arrow, 800)
+            if batch is None or batch.num_rows == 0:
+                continue
+            for row in batch.to_pylist():
+                if row.get("product_id") != product:
+                    continue
+                await websocket.send_json(_trade_from_row(row))
+    except WebSocketDisconnect:
+        pass
+    except Exception:  # noqa: BLE001 -- never crash the worker on a bad socket
+        with contextlib.suppress(Exception):
+            await websocket.close()
+    finally:
+        if scanner is not None:
+            with contextlib.suppress(Exception):
+                scanner.unsubscribe()
