@@ -54,6 +54,23 @@
     box-shadow: 0 0 18px rgba(78, 161, 255, 0.5);
   }
   .brand small { color: var(--muted); font-weight: 500; font-size: 12px; }
+  .nav { display: flex; gap: 6px; }
+  .nav a {
+    color: var(--muted);
+    text-decoration: none;
+    font-size: 13px;
+    font-weight: 600;
+    padding: 7px 13px;
+    border-radius: 9px;
+    border: 1px solid transparent;
+    transition: color 0.15s, border-color 0.15s, background 0.15s;
+  }
+  .nav a:hover { color: var(--text); }
+  .nav a.active {
+    color: var(--text);
+    background: var(--panel-2);
+    border-color: var(--border);
+  }
   .spacer { flex: 1; }
   select {
     background: var(--panel-2);
@@ -195,6 +212,10 @@
     <span class="logo"></span>
     Fluss Live Tape <small>serving layer over Apache Fluss</small>
   </div>
+  <nav class="nav">
+    <a href="/" class="active">Live Tape</a>
+    <a href="/orderbook">Order Book</a>
+  </nav>
   <div class="spacer"></div>
   <select id="product" aria-label="Select product"></select>
   <div class="status">

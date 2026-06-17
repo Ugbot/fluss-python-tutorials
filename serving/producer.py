@@ -71,6 +71,25 @@ TICKER_SCHEMA = pa.schema(
     ]
 )
 
+# Order book: a fixed ladder of price levels per product, modelled as a PK table
+# keyed by (product_id, side, level). Each tick overwrites the same 2*N keys, so
+# the book is a continuously-updating materialized view rather than an
+# ever-growing log -- a clean demonstration of "a live order book living in a
+# primary-key table". `level` 0 is the top of book (best bid / best ask).
+ORDERBOOK_TABLE = "serving_orderbook"
+ORDERBOOK_PATH = fluss.TablePath(DATABASE, ORDERBOOK_TABLE)
+ORDERBOOK_SCHEMA = pa.schema(
+    [
+        pa.field("product_id", pa.string()),
+        pa.field("side", pa.string()),          # "bid" or "ask"
+        pa.field("level", pa.int32()),          # 0 = best, increasing into the book
+        pa.field("price", pa.float64()),
+        pa.field("size", pa.float64()),
+        pa.field("ts", pa.timestamp("us", tz="UTC")),
+    ]
+)
+ORDERBOOK_LEVELS = 10
+
 BUCKET_COUNT = 3
 
 # Synthetic starting prices. Products not listed here fall back to a default.
@@ -170,16 +189,23 @@ async def ensure_tables(admin, *, recreate: bool = False) -> None:
         fluss.Schema(TICKER_SCHEMA, primary_keys=["product_id"]),
         bucket_count=BUCKET_COUNT,
     )
+    orderbook_desc = fluss.TableDescriptor(
+        fluss.Schema(ORDERBOOK_SCHEMA, primary_keys=["product_id", "side", "level"]),
+        bucket_count=BUCKET_COUNT,
+    )
 
     if recreate:
         await admin.drop_table(TRADES_PATH, ignore_if_not_exists=True)
         await admin.drop_table(TICKER_PATH, ignore_if_not_exists=True)
+        await admin.drop_table(ORDERBOOK_PATH, ignore_if_not_exists=True)
 
     await admin.create_table(TRADES_PATH, trades_desc, ignore_if_exists=True)
     await admin.create_table(TICKER_PATH, ticker_desc, ignore_if_exists=True)
+    await admin.create_table(ORDERBOOK_PATH, orderbook_desc, ignore_if_exists=True)
 
     await await_bucket_leader(admin, TRADES_PATH)
     await await_bucket_leader(admin, TICKER_PATH)
+    await await_bucket_leader(admin, ORDERBOOK_PATH)
 
 
 # --------------------------------------------------------------------------- #
@@ -216,6 +242,51 @@ def _ticker_row(state: ProductState, ts: datetime) -> dict:
     }
 
 
+def orderbook_rows(
+    product_id: str,
+    mid: float,
+    ts: datetime,
+    *,
+    levels: int = ORDERBOOK_LEVELS,
+) -> list[dict]:
+    """Synthesize a plausible ``levels``-deep order book around ``mid``.
+
+    Real exchange L2 feeds (e.g. Coinbase ``level2``) require authentication, so
+    we generate a realistic-looking ladder instead: a tight top-of-book spread
+    that widens slightly per level, with random sizes that tend to grow deeper
+    into the book. Returns ``2 * levels`` upsert rows (a bid and an ask per
+    level), all sharing the snapshot timestamp ``ts``.
+    """
+    half_spread = mid * 0.0005          # ~5 bps half-spread at the top of book
+    step = mid * 0.0008                 # ~8 bps between successive levels
+    rows: list[dict] = []
+    for level in range(levels):
+        ask_price = round(mid + half_spread + step * level, 4)
+        bid_price = round(max(0.01, mid - half_spread - step * level), 4)
+        depth_factor = 1.0 + 0.18 * level
+        rows.append(
+            {
+                "product_id": product_id,
+                "side": "ask",
+                "level": level,
+                "price": ask_price,
+                "size": round(random.uniform(0.2, 3.0) * depth_factor, 4),
+                "ts": ts,
+            }
+        )
+        rows.append(
+            {
+                "product_id": product_id,
+                "side": "bid",
+                "level": level,
+                "price": bid_price,
+                "size": round(random.uniform(0.2, 3.0) * depth_factor, 4),
+                "ts": ts,
+            }
+        )
+    return rows
+
+
 # --------------------------------------------------------------------------- #
 # Synthetic feed.
 # --------------------------------------------------------------------------- #
@@ -242,8 +313,10 @@ async def run_synthetic_feed(
 
     trades_table = await conn.get_table(TRADES_PATH)
     ticker_table = await conn.get_table(TICKER_PATH)
+    orderbook_table = await conn.get_table(ORDERBOOK_PATH)
     trade_writer = trades_table.new_append().create_writer()
     ticker_writer = ticker_table.new_upsert().create_writer()
+    book_writer = orderbook_table.new_upsert().create_writer()
 
     trade_id = 0
     try:
@@ -271,12 +344,16 @@ async def run_synthetic_feed(
                     }
                 )
                 ticker_writer.upsert(_ticker_row(state, ts))
+                # Refresh the order book ladder around the new mid price.
+                for row in orderbook_rows(product, state.price, ts):
+                    book_writer.upsert(row)
 
             trade_writer.write_arrow(
                 pa.Table.from_pylist(batch_rows, schema=TRADES_SCHEMA)
             )
             await trade_writer.flush()
             await ticker_writer.flush()
+            await book_writer.flush()
 
             await asyncio.sleep(interval_s)
     except asyncio.CancelledError:
@@ -284,6 +361,7 @@ async def run_synthetic_feed(
         try:
             await trade_writer.flush()
             await ticker_writer.flush()
+            await book_writer.flush()
         except Exception:  # noqa: BLE001
             pass
         raise
@@ -341,8 +419,10 @@ async def run_coinbase_feed(
 
     trades_table = await conn.get_table(TRADES_PATH)
     ticker_table = await conn.get_table(TICKER_PATH)
+    orderbook_table = await conn.get_table(ORDERBOOK_PATH)
     trade_writer = trades_table.new_append().create_writer()
     ticker_writer = ticker_table.new_upsert().create_writer()
+    book_writer = orderbook_table.new_upsert().create_writer()
 
     try:
         while stop_event is None or not stop_event.is_set():
@@ -405,8 +485,12 @@ async def run_coinbase_feed(
                         )
                     )
                     ticker_writer.upsert(_ticker_row(state, ts))
+                    # Synthesize a book ladder around the real last-trade price.
+                    for row in orderbook_rows(product, state.price, ts):
+                        book_writer.upsert(row)
                     await trade_writer.flush()
                     await ticker_writer.flush()
+                    await book_writer.flush()
             except asyncio.CancelledError:
                 raise
             except Exception:  # noqa: BLE001 -- reconnect on any feed error
@@ -421,6 +505,7 @@ async def run_coinbase_feed(
         try:
             await trade_writer.flush()
             await ticker_writer.flush()
+            await book_writer.flush()
         except Exception:  # noqa: BLE001
             pass
         raise

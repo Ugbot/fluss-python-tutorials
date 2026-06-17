@@ -36,6 +36,8 @@ import fluss
 from serving import producer
 from serving.producer import (
     BUCKET_COUNT,
+    ORDERBOOK_LEVELS,
+    ORDERBOOK_PATH,
     TICKER_PATH,
     TRADES_PATH,
 )
@@ -44,6 +46,7 @@ from serving.producer import (
 HERE = Path(__file__).resolve().parent
 STATIC_DIR = HERE / "static"
 INDEX_HTML = STATIC_DIR / "index.html"
+ORDERBOOK_HTML = STATIC_DIR / "orderbook.html"
 
 
 # --------------------------------------------------------------------------- #
@@ -138,6 +141,53 @@ async def _read_trades(
     return collected[:limit]
 
 
+async def _read_orderbook(app: FastAPI, product_id: str) -> dict[str, Any]:
+    """Read the current order book for ``product_id`` via PK lookups.
+
+    The book is a fixed ladder keyed by ``(product_id, side, level)``, so we look
+    up ``ORDERBOOK_LEVELS`` rows per side. Bids are returned best-first
+    (descending price); asks best-first (ascending price). Derived ``best_bid``,
+    ``best_ask``, ``mid`` and ``spread`` are included for convenience.
+    """
+    lookuper = app.state.orderbook_lookuper
+    levels = ORDERBOOK_LEVELS
+
+    async def side_levels(side: str) -> list[dict[str, float]]:
+        out: list[dict[str, float]] = []
+        for level in range(levels):
+            row = await lookuper.lookup(
+                {"product_id": product_id, "side": side, "level": level}
+            )
+            if row is not None:
+                out.append(
+                    {
+                        "level": int(row["level"]),
+                        "price": float(row["price"]),
+                        "size": float(row["size"]),
+                    }
+                )
+        return out
+
+    bids = await side_levels("bid")
+    asks = await side_levels("ask")
+    bids.sort(key=lambda r: r["price"], reverse=True)
+    asks.sort(key=lambda r: r["price"])
+
+    best_bid = bids[0]["price"] if bids else None
+    best_ask = asks[0]["price"] if asks else None
+    mid = (best_bid + best_ask) / 2 if best_bid and best_ask else None
+    spread = (best_ask - best_bid) if best_bid and best_ask else None
+    return {
+        "product_id": product_id,
+        "bids": bids,
+        "asks": asks,
+        "best_bid": best_bid,
+        "best_ask": best_ask,
+        "mid": mid,
+        "spread": spread,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # Lifespan: connect, create tables, start producer, tear down cleanly.
 # --------------------------------------------------------------------------- #
@@ -157,18 +207,21 @@ async def lifespan(app: FastAPI):
 
     trades_table = await conn.get_table(TRADES_PATH)
     ticker_table = await conn.get_table(TICKER_PATH)
+    orderbook_table = await conn.get_table(ORDERBOOK_PATH)
     trades_info = await admin.get_table_info(TRADES_PATH)
 
     app.state.conn = conn
     app.state.admin = admin
     app.state.trades_table = trades_table
     app.state.ticker_table = ticker_table
+    app.state.orderbook_table = orderbook_table
     app.state.num_buckets = trades_info.num_buckets or BUCKET_COUNT
     app.state.bootstrap = bootstrap
     app.state.feed = feed
     app.state.products = products
-    # A single shared lookuper is fine for concurrent reads.
+    # Single shared lookupers are fine for concurrent reads.
     app.state.ticker_lookuper = ticker_table.new_lookup().create_lookuper()
+    app.state.orderbook_lookuper = orderbook_table.new_lookup().create_lookuper()
 
     stop_event = asyncio.Event()
     app.state.stop_event = stop_event
@@ -210,8 +263,14 @@ app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 @app.get("/", include_in_schema=False)
 async def index() -> FileResponse:
-    """Serve the single-page dashboard."""
+    """Serve the live-trades dashboard page."""
     return FileResponse(str(INDEX_HTML))
+
+
+@app.get("/orderbook", include_in_schema=False)
+async def orderbook_page() -> FileResponse:
+    """Serve the order-book dashboard page."""
+    return FileResponse(str(ORDERBOOK_HTML))
 
 
 # --------------------------------------------------------------------------- #
@@ -264,6 +323,19 @@ async def trades(
     return {"product_id": product, "trades": rows}
 
 
+@app.get("/api/orderbook/{product}")
+async def orderbook(product: str) -> dict[str, Any]:
+    """Return the current order book (bids + asks ladder) for ``product``.
+
+    Backed by primary-key lookups against ``serving_orderbook`` -- each call
+    reads the latest state of the fixed price ladder.
+    """
+    book = await _read_orderbook(app, product)
+    if not book["bids"] and not book["asks"]:
+        raise HTTPException(status_code=404, detail=f"no order book for '{product}'")
+    return book
+
+
 # --------------------------------------------------------------------------- #
 # WebSocket: stream only NEW trades for a product.
 # --------------------------------------------------------------------------- #
@@ -307,5 +379,27 @@ async def ws_trades(websocket: WebSocket, product: str) -> None:
             await websocket.close()
     finally:
         if scanner is not None:
-            with contextlib.suppress(Exception):
-                scanner.unsubscribe()
+            for b in bucket_ids:
+                with contextlib.suppress(Exception):
+                    scanner.unsubscribe(b)
+
+
+@app.websocket("/api/ws/orderbook/{product}")
+async def ws_orderbook(websocket: WebSocket, product: str) -> None:
+    """Stream order-book snapshots for ``product`` a few times per second.
+
+    The book is a small fixed ladder, so rather than diffing we just re-read the
+    current state (via PK lookups) on a timer and push a full snapshot. This
+    keeps the client simple: every message is a complete, render-ready book.
+    """
+    await websocket.accept()
+    try:
+        while True:
+            book = await _read_orderbook(app, product)
+            await websocket.send_json(book)
+            await asyncio.sleep(0.5)
+    except WebSocketDisconnect:
+        pass
+    except Exception:  # noqa: BLE001 -- never crash the worker on a bad socket
+        with contextlib.suppress(Exception):
+            await websocket.close()
