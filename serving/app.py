@@ -36,6 +36,7 @@ import fluss
 from serving import producer
 from serving.producer import (
     BUCKET_COUNT,
+    CANDLES_PATH,
     ORDERBOOK_LEVELS,
     ORDERBOOK_PATH,
     TICKER_PATH,
@@ -47,6 +48,7 @@ HERE = Path(__file__).resolve().parent
 STATIC_DIR = HERE / "static"
 INDEX_HTML = STATIC_DIR / "index.html"
 ORDERBOOK_HTML = STATIC_DIR / "orderbook.html"
+CHARTS_HTML = STATIC_DIR / "charts.html"
 
 
 # --------------------------------------------------------------------------- #
@@ -188,6 +190,64 @@ async def _read_orderbook(app: FastAPI, product_id: str) -> dict[str, Any]:
     }
 
 
+async def _read_candles(
+    app: FastAPI, product_id: str, limit: int
+) -> list[dict[str, Any]]:
+    """Read historical candles for ``product_id`` (oldest first, last ``limit``).
+
+    The candle log is seeded once and not appended to live, so a snapshot read is
+    bounded and safe. We scan all buckets up to the snapshot end, filter by
+    product and sort by candle open time.
+    """
+    table = app.state.candles_table
+    admin = app.state.admin
+    num_buckets = app.state.candles_buckets
+
+    latest = await admin.list_offsets(
+        CANDLES_PATH,
+        bucket_ids=list(range(num_buckets)),
+        offset_spec=fluss.OffsetSpec.latest(),
+    )
+    expected = sum(latest.values())
+    if expected <= 0:
+        return []
+
+    scanner = await table.new_scan().create_record_batch_log_scanner()
+    scanner.subscribe_buckets({i: fluss.EARLIEST_OFFSET for i in range(num_buckets)})
+
+    candles: list[dict[str, Any]] = []
+    try:
+        read = 0
+        polls = 0
+        while read < expected and polls < 400:
+            polls += 1
+            batch = await asyncio.to_thread(scanner.poll_arrow, 300)
+            if batch is None or batch.num_rows == 0:
+                continue
+            read += batch.num_rows
+            for row in batch.to_pylist():
+                if row.get("product_id") != product_id:
+                    continue
+                candles.append(
+                    {
+                        "t": int(row["bucket_start"]),
+                        "open": float(row["open"]),
+                        "high": float(row["high"]),
+                        "low": float(row["low"]),
+                        "close": float(row["close"]),
+                        "volume": float(row["volume"]),
+                        "source": row.get("source"),
+                    }
+                )
+    finally:
+        for b in range(num_buckets):
+            with contextlib.suppress(Exception):
+                scanner.unsubscribe(b)
+
+    candles.sort(key=lambda c: c["t"])
+    return candles[-limit:]
+
+
 # --------------------------------------------------------------------------- #
 # Lifespan: connect, create tables, start producer, tear down cleanly.
 # --------------------------------------------------------------------------- #
@@ -208,20 +268,38 @@ async def lifespan(app: FastAPI):
     trades_table = await conn.get_table(TRADES_PATH)
     ticker_table = await conn.get_table(TICKER_PATH)
     orderbook_table = await conn.get_table(ORDERBOOK_PATH)
+    candles_table = await conn.get_table(CANDLES_PATH)
     trades_info = await admin.get_table_info(TRADES_PATH)
+    candles_info = await admin.get_table_info(CANDLES_PATH)
 
     app.state.conn = conn
     app.state.admin = admin
     app.state.trades_table = trades_table
     app.state.ticker_table = ticker_table
     app.state.orderbook_table = orderbook_table
+    app.state.candles_table = candles_table
     app.state.num_buckets = trades_info.num_buckets or BUCKET_COUNT
+    app.state.candles_buckets = candles_info.num_buckets or BUCKET_COUNT
     app.state.bootstrap = bootstrap
     app.state.feed = feed
     app.state.products = products
+    app.state.real_products = producer.get_real_products()
     # Single shared lookupers are fine for concurrent reads.
     app.state.ticker_lookuper = ticker_table.new_lookup().create_lookuper()
     app.state.orderbook_lookuper = orderbook_table.new_lookup().create_lookuper()
+
+    # Seed the candle history once (real Coinbase backfill + synthetic sim) if
+    # the table is empty. On a restart against a live cluster the data persists,
+    # so we skip re-seeding.
+    candle_offsets = await admin.list_offsets(
+        CANDLES_PATH,
+        bucket_ids=list(range(app.state.candles_buckets)),
+        offset_spec=fluss.OffsetSpec.latest(),
+    )
+    if sum(candle_offsets.values()) == 0:
+        real_n = await producer.backfill_real_candles(conn)
+        syn_n = await producer.seed_synthetic_candles(conn)
+        print(f"[candles] seeded: real={real_n} synthetic={syn_n}")
 
     stop_event = asyncio.Event()
     app.state.stop_event = stop_event
@@ -271,6 +349,12 @@ async def index() -> FileResponse:
 async def orderbook_page() -> FileResponse:
     """Serve the order-book dashboard page."""
     return FileResponse(str(ORDERBOOK_HTML))
+
+
+@app.get("/charts", include_in_schema=False)
+async def charts_page() -> FileResponse:
+    """Serve the historical charts page (candles + indicators)."""
+    return FileResponse(str(CHARTS_HTML))
 
 
 # --------------------------------------------------------------------------- #
@@ -334,6 +418,32 @@ async def orderbook(product: str) -> dict[str, Any]:
     if not book["bids"] and not book["asks"]:
         raise HTTPException(status_code=404, detail=f"no order book for '{product}'")
     return book
+
+
+@app.get("/api/chart-products")
+async def chart_products() -> dict[str, Any]:
+    """Products that have candle history, split into real vs synthetic."""
+    return {
+        "real": list(getattr(app.state, "real_products", producer.get_real_products())),
+        "synthetic": list(getattr(app.state, "products", producer.get_products())),
+    }
+
+
+@app.get("/api/candles/{product}")
+async def candles(
+    product: str,
+    limit: int = Query(default=1000, ge=1, le=5000),
+) -> dict[str, Any]:
+    """Return historical OHLCV candles for ``product`` (oldest first)."""
+    rows = await _read_candles(app, product, limit)
+    if not rows:
+        raise HTTPException(status_code=404, detail=f"no candles for '{product}'")
+    return {
+        "product_id": product,
+        "granularity": producer.CANDLE_GRANULARITY,
+        "source": rows[0].get("source"),
+        "candles": rows,
+    }
 
 
 # --------------------------------------------------------------------------- #

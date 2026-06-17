@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Fluss Charts</title>
+<style>
+  :root {
+    --bg: #0a0e14; --panel: #121821; --panel-2: #161e29; --border: #233040;
+    --text: #e6edf3; --muted: #8b98a9; --accent: #4ea1ff;
+    --up: #26a69a; --down: #ef5350;
+    --sma: #f4c430; --ema: #b57bff; --rsi: #4ea1ff;
+    --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background: radial-gradient(1200px 700px at 80% -10%, #15202e 0%, var(--bg) 55%);
+    -webkit-font-smoothing: antialiased;
+  }
+  header {
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+    padding: 16px 28px; border-bottom: 1px solid var(--border);
+    background: rgba(10, 14, 20, 0.6); backdrop-filter: blur(8px);
+    position: sticky; top: 0; z-index: 10;
+  }
+  .brand { font-weight: 700; font-size: 18px; display: flex; align-items: center; gap: 10px; }
+  .brand .logo { width: 26px; height: 26px; border-radius: 7px;
+    background: linear-gradient(135deg, var(--accent), #8b5cff); box-shadow: 0 0 18px rgba(78,161,255,0.5); }
+  .brand small { color: var(--muted); font-weight: 500; font-size: 12px; }
+  .nav { display: flex; gap: 6px; }
+  .nav a { color: var(--muted); text-decoration: none; font-size: 13px; font-weight: 600;
+    padding: 7px 13px; border-radius: 9px; border: 1px solid transparent; transition: all 0.15s; }
+  .nav a:hover { color: var(--text); }
+  .nav a.active { color: var(--text); background: var(--panel-2); border-color: var(--border); }
+  .spacer { flex: 1; }
+  select { background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 10px; padding: 9px 14px; font-size: 14px; font-weight: 600; cursor: pointer; outline: none; }
+  select:hover { border-color: var(--accent); }
+  .toggles { display: flex; gap: 6px; }
+  .toggle { font-size: 12px; font-weight: 600; color: var(--muted); cursor: pointer;
+    padding: 7px 11px; border-radius: 9px; border: 1px solid var(--border); background: var(--panel-2); user-select: none; }
+  .toggle.on { color: var(--text); }
+  .toggle.sma.on { border-color: var(--sma); color: var(--sma); }
+  .toggle.ema.on { border-color: var(--ema); color: var(--ema); }
+  .badge { font-size: 11px; font-family: var(--mono); padding: 3px 8px; border-radius: 6px;
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--muted); }
+  .badge.real { color: var(--up); border-color: rgba(38,166,154,0.5); }
+  .badge.synthetic { color: var(--sma); border-color: rgba(244,196,48,0.4); }
+  main { max-width: 1240px; margin: 0 auto; padding: 20px 24px 50px; }
+  .legend { display: flex; gap: 18px; flex-wrap: wrap; font-family: var(--mono); font-size: 13px;
+    color: var(--muted); padding: 4px 4px 14px; }
+  .legend b { color: var(--text); font-variant-numeric: tabular-nums; }
+  .legend .up { color: var(--up); } .legend .down { color: var(--down); }
+  .panel { background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    overflow: hidden; }
+  .panel + .panel { margin-top: 14px; }
+  .panel .cap { padding: 9px 16px; font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px;
+    color: var(--muted); border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; }
+  canvas { display: block; width: 100%; cursor: crosshair; }
+  #price { height: 420px; }
+  #volume { height: 90px; }
+  #rsi { height: 130px; }
+  .hint { color: var(--muted); font-size: 12px; padding: 10px 4px 0; }
+  .status { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); font-family: var(--mono); }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); }
+  .dot.live { background: var(--up); } .dot.down { background: var(--down); }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><span class="logo"></span>Fluss Charts <small>history + indicators over Fluss</small></div>
+  <nav class="nav">
+    <a href="/">Live Tape</a>
+    <a href="/orderbook">Order Book</a>
+    <a href="/charts" class="active">Charts</a>
+  </nav>
+  <div class="spacer"></div>
+  <div class="toggles">
+    <span class="toggle sma on" id="t-sma" title="Simple moving average (20)">SMA 20</span>
+    <span class="toggle ema on" id="t-ema" title="Exponential moving average (50)">EMA 50</span>
+  </div>
+  <select id="product" aria-label="Select product"></select>
+  <div class="status"><span class="dot" id="dot"></span><span id="status-text">loading</span></div>
+</header>
+
+<main>
+  <div class="legend" id="legend">
+    <span>Hover the chart for OHLC · scroll to zoom · drag to pan</span>
+  </div>
+
+  <div class="panel">
+    <div class="cap"><span>Price · 1h candles <span class="badge" id="src-badge">--</span></span><span id="range-meta"></span></div>
+    <canvas id="price"></canvas>
+  </div>
+  <div class="panel">
+    <div class="cap"><span>Volume</span><span></span></div>
+    <canvas id="volume"></canvas>
+  </div>
+  <div class="panel">
+    <div class="cap"><span>RSI (14)</span><span id="rsi-meta"></span></div>
+    <canvas id="rsi"></canvas>
+  </div>
+
+  <p class="hint">
+    Real products (BTC-USD, ETH-USD) are backfilled from the
+    <a href="https://docs.cdp.coinbase.com/exchange/docs/welcome" style="color:var(--accent)">Coinbase public API</a>;
+    synthetic products are simulated. All candles are stored in the
+    <code>serving_candles</code> Fluss log table and served by FastAPI.
+  </p>
+</main>
+
+<script>
+"use strict";
+
+const SMA_PERIOD = 20, EMA_PERIOD = 50, RSI_PERIOD = 14;
+const MIN_VIEW = 12;
+
+const els = {
+  product: document.getElementById("product"),
+  dot: document.getElementById("dot"),
+  statusText: document.getElementById("status-text"),
+  price: document.getElementById("price"),
+  volume: document.getElementById("volume"),
+  rsi: document.getElementById("rsi"),
+  legend: document.getElementById("legend"),
+  rangeMeta: document.getElementById("range-meta"),
+  rsiMeta: document.getElementById("rsi-meta"),
+  srcBadge: document.getElementById("src-badge"),
+  tSma: document.getElementById("t-sma"),
+  tEma: document.getElementById("t-ema"),
+};
+
+let candles = [];      // {t, open, high, low, close, volume}
+let sma = [], ema = [], rsi = [];
+let view = { start: 0, count: 120 };   // indices into candles
+let hover = null;      // index under cursor, or null
+let showSma = true, showEma = true;
+let drag = null;       // { x, start }
+
+function fmt(n, dp = 2) {
+  if (n == null || Number.isNaN(Number(n))) return "--";
+  return Number(n).toLocaleString(undefined, { minimumFractionDigits: dp, maximumFractionDigits: dp });
+}
+function setStatus(s) {
+  els.dot.className = "dot" + (s === "live" ? " live" : s === "down" ? " down" : "");
+  els.statusText.textContent = s === "live" ? "loaded" : s === "down" ? "error" : "loading";
+}
+
+// ----- indicators -----
+function computeSMA(data, period) {
+  const out = new Array(data.length).fill(null);
+  let sum = 0;
+  for (let i = 0; i < data.length; i++) {
+    sum += data[i].close;
+    if (i >= period) sum -= data[i - period].close;
+    if (i >= period - 1) out[i] = sum / period;
+  }
+  return out;
+}
+function computeEMA(data, period) {
+  const out = new Array(data.length).fill(null);
+  const k = 2 / (period + 1);
+  let prev = null;
+  for (let i = 0; i < data.length; i++) {
+    const c = data[i].close;
+    prev = prev == null ? c : c * k + prev * (1 - k);
+    if (i >= period - 1) out[i] = prev;
+  }
+  return out;
+}
+function computeRSI(data, period) {
+  const out = new Array(data.length).fill(null);
+  if (data.length <= period) return out;
+  let gain = 0, loss = 0;
+  for (let i = 1; i <= period; i++) {
+    const ch = data[i].close - data[i - 1].close;
+    if (ch >= 0) gain += ch; else loss -= ch;
+  }
+  gain /= period; loss /= period;
+  out[period] = loss === 0 ? 100 : 100 - 100 / (1 + gain / loss);
+  for (let i = period + 1; i < data.length; i++) {
+    const ch = data[i].close - data[i - 1].close;
+    const g = ch >= 0 ? ch : 0, l = ch < 0 ? -ch : 0;
+    gain = (gain * (period - 1) + g) / period;
+    loss = (loss * (period - 1) + l) / period;
+    out[i] = loss === 0 ? 100 : 100 - 100 / (1 + gain / loss);
+  }
+  return out;
+}
+
+// ----- canvas helpers -----
+function prep(canvas) {
+  const ctx = canvas.getContext("2d");
+  const ratio = window.devicePixelRatio || 1;
+  const w = canvas.clientWidth || 800, h = canvas.clientHeight || 200;
+  if (canvas.width !== w * ratio || canvas.height !== h * ratio) {
+    canvas.width = w * ratio; canvas.height = h * ratio;
+  }
+  ctx.setTransform(ratio, 0, 0, ratio, 0, 0);
+  ctx.clearRect(0, 0, w, h);
+  return { ctx, w, h };
+}
+function viewSlice() {
+  const start = Math.max(0, Math.min(view.start, candles.length - MIN_VIEW));
+  const count = Math.max(MIN_VIEW, Math.min(view.count, candles.length - start));
+  return { start, end: start + count, count };
+}
+const PADL = 8, PADR = 64; // right gutter for the price axis
+
+function xFor(i, vs, w) {
+  const inner = w - PADL - PADR;
+  return PADL + ((i - vs.start) + 0.5) / vs.count * inner;
+}
+
+function render() {
+  if (!candles.length) return;
+  const vs = viewSlice();
+  view.start = vs.start; view.count = vs.count;
+  drawPrice(vs);
+  drawVolume(vs);
+  drawRSI(vs);
+  drawLegend(vs);
+  const a = new Date(candles[vs.start].t * 1000), b = new Date(candles[vs.end - 1].t * 1000);
+  els.rangeMeta.textContent =
+    `${a.toLocaleString(undefined,{month:"short",day:"numeric",hour:"2-digit"})} → ` +
+    `${b.toLocaleString(undefined,{month:"short",day:"numeric",hour:"2-digit"})} · ${vs.count} candles`;
+}
+
+function drawPrice(vs) {
+  const { ctx, w, h } = prep(els.price);
+  const inner = w - PADL - PADR;
+  const cw = inner / vs.count;
+  let lo = Infinity, hi = -Infinity;
+  for (let i = vs.start; i < vs.end; i++) {
+    lo = Math.min(lo, candles[i].low); hi = Math.max(hi, candles[i].high);
+    if (showSma && sma[i] != null) { lo = Math.min(lo, sma[i]); hi = Math.max(hi, sma[i]); }
+    if (showEma && ema[i] != null) { lo = Math.min(lo, ema[i]); hi = Math.max(hi, ema[i]); }
+  }
+  const pad = (hi - lo) * 0.08 || 1; lo -= pad; hi += pad;
+  const y = (p) => 8 + (1 - (p - lo) / (hi - lo)) * (h - 16);
+
+  // grid + price axis
+  ctx.font = "11px " + getComputedStyle(document.body).getPropertyValue("--mono");
+  ctx.textBaseline = "middle";
+  ctx.strokeStyle = "rgba(35,48,64,0.6)"; ctx.fillStyle = "#8b98a9"; ctx.lineWidth = 1;
+  for (let g = 0; g <= 4; g++) {
+    const p = lo + (hi - lo) * g / 4, yy = y(p);
+    ctx.beginPath(); ctx.moveTo(PADL, yy); ctx.lineTo(w - PADR, yy); ctx.stroke();
+    ctx.fillText(fmt(p), w - PADR + 6, yy);
+  }
+
+  // candles
+  const bodyW = Math.max(1, Math.min(cw * 0.7, 16));
+  for (let i = vs.start; i < vs.end; i++) {
+    const c = candles[i], cx = xFor(i, vs, w);
+    const up = c.close >= c.open;
+    const col = up ? getCss("--up") : getCss("--down");
+    ctx.strokeStyle = col; ctx.fillStyle = col; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(cx, y(c.high)); ctx.lineTo(cx, y(c.low)); ctx.stroke();
+    const yo = y(c.open), yc = y(c.close);
+    const top = Math.min(yo, yc), bh = Math.max(1, Math.abs(yc - yo));
+    ctx.fillRect(cx - bodyW / 2, top, bodyW, bh);
+  }
+
+  if (showSma) drawOverlay(ctx, sma, vs, w, y, getCss("--sma"));
+  if (showEma) drawOverlay(ctx, ema, vs, w, y, getCss("--ema"));
+
+  // crosshair
+  if (hover != null && hover >= vs.start && hover < vs.end) {
+    const cx = xFor(hover, vs, w);
+    ctx.strokeStyle = "rgba(139,152,169,0.45)"; ctx.setLineDash([3, 3]); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(cx, 8); ctx.lineTo(cx, h - 8); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+}
+
+function drawOverlay(ctx, series, vs, w, y, color) {
+  ctx.beginPath(); let started = false;
+  for (let i = vs.start; i < vs.end; i++) {
+    if (series[i] == null) { started = false; continue; }
+    const cx = xFor(i, vs, w);
+    if (!started) { ctx.moveTo(cx, y(series[i])); started = true; }
+    else ctx.lineTo(cx, y(series[i]));
+  }
+  ctx.strokeStyle = color; ctx.lineWidth = 1.6; ctx.lineJoin = "round"; ctx.stroke();
+}
+
+function drawVolume(vs) {
+  const { ctx, w, h } = prep(els.volume);
+  const inner = w - PADL - PADR;
+  const cw = inner / vs.count;
+  let maxV = 0;
+  for (let i = vs.start; i < vs.end; i++) maxV = Math.max(maxV, candles[i].volume);
+  maxV = maxV || 1;
+  const bodyW = Math.max(1, Math.min(cw * 0.7, 16));
+  for (let i = vs.start; i < vs.end; i++) {
+    const c = candles[i], cx = xFor(i, vs, w);
+    const bh = (c.volume / maxV) * (h - 12);
+    ctx.fillStyle = (c.close >= c.open ? getCss("--up") : getCss("--down")) + "99";
+    ctx.fillRect(cx - bodyW / 2, h - 6 - bh, bodyW, bh);
+  }
+}
+
+function drawRSI(vs) {
+  const { ctx, w, h } = prep(els.rsi);
+  const top = 10, bot = h - 10;
+  const y = (v) => top + (1 - v / 100) * (bot - top);
+  // 30/70 band
+  ctx.fillStyle = "rgba(78,161,255,0.07)";
+  ctx.fillRect(PADL, y(70), w - PADL - PADR, y(30) - y(70));
+  ctx.strokeStyle = "rgba(35,48,64,0.9)"; ctx.fillStyle = "#8b98a9";
+  ctx.font = "10px " + getComputedStyle(document.body).getPropertyValue("--mono");
+  ctx.textBaseline = "middle"; ctx.lineWidth = 1;
+  [30, 50, 70].forEach((lvl) => {
+    ctx.beginPath(); ctx.moveTo(PADL, y(lvl)); ctx.lineTo(w - PADR, y(lvl)); ctx.stroke();
+    ctx.fillText(String(lvl), w - PADR + 6, y(lvl));
+  });
+  ctx.beginPath(); let started = false;
+  for (let i = vs.start; i < vs.end; i++) {
+    if (rsi[i] == null) { started = false; continue; }
+    const cx = xFor(i, vs, w);
+    if (!started) { ctx.moveTo(cx, y(rsi[i])); started = true; }
+    else ctx.lineTo(cx, y(rsi[i]));
+  }
+  ctx.strokeStyle = getCss("--rsi"); ctx.lineWidth = 1.6; ctx.stroke();
+  const last = hover != null ? rsi[hover] : rsi[vs.end - 1];
+  els.rsiMeta.textContent = last != null ? "RSI " + fmt(last, 1) : "";
+}
+
+function drawLegend(vs) {
+  const i = (hover != null && hover >= vs.start && hover < vs.end) ? hover : vs.end - 1;
+  const c = candles[i];
+  const up = c.close >= c.open;
+  const cls = up ? "up" : "down";
+  const dt = new Date(c.t * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  els.legend.innerHTML =
+    `<span>${dt}</span>` +
+    `<span>O <b>${fmt(c.open)}</b></span>` +
+    `<span>H <b>${fmt(c.high)}</b></span>` +
+    `<span>L <b>${fmt(c.low)}</b></span>` +
+    `<span>C <b class="${cls}">${fmt(c.close)}</b></span>` +
+    `<span>V <b>${fmt(c.volume, 2)}</b></span>` +
+    (sma[i] != null ? `<span style="color:var(--sma)">SMA <b style="color:var(--sma)">${fmt(sma[i])}</b></span>` : "") +
+    (ema[i] != null ? `<span style="color:var(--ema)">EMA <b style="color:var(--ema)">${fmt(ema[i])}</b></span>` : "");
+}
+
+function getCss(v) { return getComputedStyle(document.body).getPropertyValue(v).trim(); }
+
+// ----- interaction -----
+function indexAtX(clientX) {
+  const rect = els.price.getBoundingClientRect();
+  const vs = viewSlice();
+  const inner = rect.width - PADL - PADR;
+  const frac = (clientX - rect.left - PADL) / inner;
+  return Math.round(vs.start + frac * vs.count - 0.5);
+}
+
+function onWheel(e) {
+  if (!candles.length) return;
+  e.preventDefault();
+  const vs = viewSlice();
+  const rect = els.price.getBoundingClientRect();
+  const inner = rect.width - PADL - PADR;
+  const frac = Math.max(0, Math.min(1, (e.clientX - rect.left - PADL) / inner));
+  const idxUnder = vs.start + frac * vs.count;
+  const factor = e.deltaY > 0 ? 1.15 : 1 / 1.15;
+  let newCount = Math.round(vs.count * factor);
+  newCount = Math.max(MIN_VIEW, Math.min(candles.length, newCount));
+  view.count = newCount;
+  view.start = Math.round(idxUnder - frac * newCount);
+  render();
+}
+function onDown(e) { drag = { x: e.clientX, start: viewSlice().start }; }
+function onHover(e) {
+  if (drag) return;            // while dragging, the window handler drives the view
+  hover = indexAtX(e.clientX);
+  render();
+}
+function onDragMove(e) {
+  if (!drag) return;           // on window so panning continues off-canvas
+  const rect = els.price.getBoundingClientRect();
+  const vs = viewSlice();
+  const cw = (rect.width - PADL - PADR) / vs.count;
+  const dCandles = (e.clientX - drag.x) / cw;
+  view.start = Math.round(drag.start - dCandles);
+  render();
+}
+function onUp() { drag = null; }
+function onLeave() { if (!drag) { hover = null; render(); } }
+
+[els.price, els.volume, els.rsi].forEach((cv) => {
+  cv.addEventListener("wheel", onWheel, { passive: false });
+  cv.addEventListener("mousemove", onHover);
+  cv.addEventListener("mouseleave", onLeave);
+  cv.addEventListener("mousedown", onDown);
+});
+window.addEventListener("mousemove", onDragMove);
+window.addEventListener("mouseup", onUp);
+window.addEventListener("resize", render);
+
+els.tSma.addEventListener("click", () => { showSma = !showSma; els.tSma.classList.toggle("on", showSma); render(); });
+els.tEma.addEventListener("click", () => { showEma = !showEma; els.tEma.classList.toggle("on", showEma); render(); });
+
+// ----- data -----
+async function loadProducts() {
+  try {
+    const res = await fetch("/api/chart-products");
+    const data = await res.json();
+    els.product.innerHTML = "";
+    const groups = [["real", "Real · Coinbase"], ["synthetic", "Synthetic"]];
+    let first = null;
+    for (const [key, label] of groups) {
+      const list = data[key] || [];
+      if (!list.length) continue;
+      const og = document.createElement("optgroup");
+      og.label = label;
+      list.forEach((p) => {
+        const o = document.createElement("option");
+        o.value = p; o.textContent = p; o.dataset.kind = key;
+        og.appendChild(o);
+        if (!first) first = p;
+      });
+      els.product.appendChild(og);
+    }
+    if (first) loadCandles(first);
+  } catch (e) { setStatus("down"); }
+}
+
+async function loadCandles(product) {
+  setStatus("loading");
+  try {
+    const res = await fetch("/api/candles/" + encodeURIComponent(product) + "?limit=1000");
+    if (!res.ok) { setStatus("down"); return; }
+    const data = await res.json();
+    candles = data.candles || [];
+    sma = computeSMA(candles, SMA_PERIOD);
+    ema = computeEMA(candles, EMA_PERIOD);
+    rsi = computeRSI(candles, RSI_PERIOD);
+    view = { start: Math.max(0, candles.length - 120), count: Math.min(120, candles.length) };
+    hover = null;
+    const badge = els.srcBadge;
+    badge.textContent = data.source === "real" ? "real · Coinbase" : "synthetic";
+    badge.className = "badge " + (data.source === "real" ? "real" : "synthetic");
+    setStatus("live");
+    render();
+  } catch (e) { setStatus("down"); }
+}
+
+els.product.addEventListener("change", (e) => loadCandles(e.target.value));
+setStatus("loading");
+loadProducts();
+</script>
+</body>
+</html>

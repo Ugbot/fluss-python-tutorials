@@ -30,7 +30,7 @@ import json
 import os
 import random
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Awaitable, Callable, Iterable
 
 import pyarrow as pa
@@ -90,7 +90,31 @@ ORDERBOOK_SCHEMA = pa.schema(
 )
 ORDERBOOK_LEVELS = 10
 
+# Historical OHLCV candles for the charting page. An append-only LOG table seeded
+# once at startup: REAL hourly candles pulled from Coinbase for the real product
+# universe, plus simulated history for the synthetic products. This is the
+# "scroll/zoom over the past + technical indicators" data source.
+CANDLES_TABLE = "serving_candles"
+CANDLES_PATH = fluss.TablePath(DATABASE, CANDLES_TABLE)
+CANDLES_SCHEMA = pa.schema(
+    [
+        pa.field("product_id", pa.string()),
+        pa.field("source", pa.string()),       # "real" or "synthetic"
+        pa.field("bucket_start", pa.int64()),  # epoch seconds (candle open time)
+        pa.field("open", pa.float64()),
+        pa.field("high", pa.float64()),
+        pa.field("low", pa.float64()),
+        pa.field("close", pa.float64()),
+        pa.field("volume", pa.float64()),
+        pa.field("ts", pa.timestamp("us", tz="UTC")),
+    ]
+)
+CANDLE_GRANULARITY = 3600   # 1-hour candles
+HISTORY_CANDLES = 600       # how many synthetic candles to simulate per product
+
 BUCKET_COUNT = 3
+
+COINBASE_REST_URL = "https://api.exchange.coinbase.com"
 
 # Synthetic starting prices. Products not listed here fall back to a default.
 DEFAULT_BASE_PRICES = {
@@ -115,6 +139,12 @@ def get_bootstrap() -> str:
 def get_products() -> list[str]:
     """Return the configured product universe for the synthetic feed."""
     raw = os.environ.get("SERVING_PRODUCTS", "ACME,GLOBEX,INITECH")
+    return [p.strip() for p in raw.split(",") if p.strip()]
+
+
+def get_real_products() -> list[str]:
+    """Return the real (Coinbase) product universe used for candle backfill."""
+    raw = os.environ.get("SERVING_REAL_PRODUCTS", "BTC-USD,ETH-USD")
     return [p.strip() for p in raw.split(",") if p.strip()]
 
 
@@ -193,19 +223,180 @@ async def ensure_tables(admin, *, recreate: bool = False) -> None:
         fluss.Schema(ORDERBOOK_SCHEMA, primary_keys=["product_id", "side", "level"]),
         bucket_count=BUCKET_COUNT,
     )
+    candles_desc = fluss.TableDescriptor(
+        fluss.Schema(CANDLES_SCHEMA), bucket_count=BUCKET_COUNT
+    )
 
     if recreate:
         await admin.drop_table(TRADES_PATH, ignore_if_not_exists=True)
         await admin.drop_table(TICKER_PATH, ignore_if_not_exists=True)
         await admin.drop_table(ORDERBOOK_PATH, ignore_if_not_exists=True)
+        await admin.drop_table(CANDLES_PATH, ignore_if_not_exists=True)
 
     await admin.create_table(TRADES_PATH, trades_desc, ignore_if_exists=True)
     await admin.create_table(TICKER_PATH, ticker_desc, ignore_if_exists=True)
     await admin.create_table(ORDERBOOK_PATH, orderbook_desc, ignore_if_exists=True)
+    await admin.create_table(CANDLES_PATH, candles_desc, ignore_if_exists=True)
 
     await await_bucket_leader(admin, TRADES_PATH)
     await await_bucket_leader(admin, TICKER_PATH)
     await await_bucket_leader(admin, ORDERBOOK_PATH)
+    await await_bucket_leader(admin, CANDLES_PATH)
+
+
+# --------------------------------------------------------------------------- #
+# Historical candle backfill (real Coinbase) + synthetic candle seeding.
+# --------------------------------------------------------------------------- #
+
+
+def _fetch_coinbase_candles(
+    product_id: str,
+    granularity: int = CANDLE_GRANULARITY,
+    pages: int = 3,
+) -> list[list[float]]:
+    """Fetch historical candles from Coinbase's public REST API (synchronous).
+
+    Each request returns up to 300 candles ``[time, low, high, open, close,
+    volume]`` newest-first; we page backwards ``pages`` times for more history.
+    Raises on transport/HTTP errors so the caller can skip the product.
+    """
+    import requests  # local import keeps offline/synthetic deployments light
+
+    session = requests.Session()
+    rows: list[list[float]] = []
+    end_dt = datetime.now(timezone.utc)
+    for _ in range(pages):
+        start_dt = end_dt - timedelta(seconds=granularity * 300)
+        resp = session.get(
+            f"{COINBASE_REST_URL}/products/{product_id}/candles",
+            params={
+                "granularity": granularity,
+                "start": start_dt.isoformat(),
+                "end": end_dt.isoformat(),
+            },
+            timeout=10,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if not data:
+            break
+        rows.extend(data)
+        oldest = min(int(c[0]) for c in data)
+        end_dt = datetime.fromtimestamp(oldest, tz=timezone.utc)
+        time.sleep(0.34)  # stay under the ~10 req/s public rate limit
+    return rows
+
+
+async def backfill_real_candles(
+    conn: "fluss.FlussConnection",
+    products: Iterable[str] | None = None,
+    *,
+    granularity: int = CANDLE_GRANULARITY,
+    pages: int = 3,
+) -> int:
+    """Append real Coinbase historical candles into ``serving_candles``.
+
+    Best-effort: a product that fails (e.g. no internet) is skipped with a log
+    line so the synthetic side still works. Returns the number of candles
+    written.
+    """
+    products = list(products) if products is not None else get_real_products()
+    table = await conn.get_table(CANDLES_PATH)
+    writer = table.new_append().create_writer()
+
+    total = 0
+    for product in products:
+        try:
+            raw = await asyncio.to_thread(
+                _fetch_coinbase_candles, product, granularity, pages
+            )
+        except Exception as exc:  # noqa: BLE001 -- network optional
+            print(f"[candles] real backfill for {product} skipped: {exc}")
+            continue
+
+        seen: set[int] = set()
+        rows: list[dict] = []
+        for candle in raw:
+            t = int(candle[0])
+            if t in seen:
+                continue
+            seen.add(t)
+            low, high, open_, close, volume = (float(candle[i]) for i in range(1, 6))
+            rows.append(
+                {
+                    "product_id": product,
+                    "source": "real",
+                    "bucket_start": t,
+                    "open": open_,
+                    "high": high,
+                    "low": low,
+                    "close": close,
+                    "volume": volume,
+                    "ts": datetime.fromtimestamp(t, tz=timezone.utc),
+                }
+            )
+        if rows:
+            writer.write_arrow(pa.Table.from_pylist(rows, schema=CANDLES_SCHEMA))
+            total += len(rows)
+            print(f"[candles] real {product}: {len(rows)} candles")
+
+    await writer.flush()
+    return total
+
+
+async def seed_synthetic_candles(
+    conn: "fluss.FlussConnection",
+    products: Iterable[str] | None = None,
+    *,
+    granularity: int = CANDLE_GRANULARITY,
+    count: int = HISTORY_CANDLES,
+) -> int:
+    """Simulate and append ``count`` historical candles per synthetic product.
+
+    A coherent random walk runs forward from ``count`` buckets ago to now, with a
+    few intrabar steps per candle so the OHLC relationships are realistic. Gives
+    the charting page immediate scroll/zoom history for the non-real side.
+    """
+    products = list(products) if products is not None else get_products()
+    table = await conn.get_table(CANDLES_PATH)
+    writer = table.new_append().create_writer()
+
+    now = int(time.time())
+    now -= now % granularity
+    start_t = now - granularity * count
+
+    total = 0
+    for product in products:
+        price = DEFAULT_BASE_PRICES.get(product, 100.0)
+        rows: list[dict] = []
+        for i in range(count):
+            t = start_t + i * granularity
+            open_ = price
+            high = low = close = open_
+            for _ in range(6):  # intrabar walk
+                price = max(0.01, price * (1.0 + random.uniform(-0.012, 0.012)))
+                high = max(high, price)
+                low = min(low, price)
+                close = price
+            rows.append(
+                {
+                    "product_id": product,
+                    "source": "synthetic",
+                    "bucket_start": t,
+                    "open": round(open_, 4),
+                    "high": round(high, 4),
+                    "low": round(low, 4),
+                    "close": round(close, 4),
+                    "volume": round(random.uniform(50.0, 500.0), 4),
+                    "ts": datetime.fromtimestamp(t, tz=timezone.utc),
+                }
+            )
+        writer.write_arrow(pa.Table.from_pylist(rows, schema=CANDLES_SCHEMA))
+        total += len(rows)
+        print(f"[candles] synthetic {product}: {len(rows)} candles")
+
+    await writer.flush()
+    return total
 
 
 # --------------------------------------------------------------------------- #

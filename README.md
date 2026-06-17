@@ -98,13 +98,24 @@ stack. The compose stack runs it automatically:
 
 ```bash
 cd docker && docker compose up -d --build   # starts the cluster, Jupyter, AND the serving app
-open http://localhost:8000                   # live dashboard: ticker cards, trade tape, price sparkline
+open http://localhost:8000                   # live dashboard
 ```
 
-It exposes **REST** endpoints backed by PK lookups (`/api/ticker/{p}`) and log
-scans (`/api/trades/{p}`), plus a **WebSocket** (`/api/ws/trades/{p}`) that
-streams new trades straight off a Fluss log. A built-in producer feeds synthetic
-market data by default (`SERVING_FEED=coinbase` switches it to the live feed).
+Three pages, all backed by Fluss:
+
+- **Live Tape** (`/`) — ticker cards, a live trade tape and a price sparkline.
+- **Order Book** (`/orderbook`) — a live bid/ask ladder with depth bars and a
+  cumulative market-depth chart.
+- **Charts** (`/charts`) — a **scroll/zoomable** historical candlestick chart
+  with SMA/EMA overlays, a volume strip and an **RSI(14)** panel, over both
+  **real Coinbase** series (BTC-USD, ETH-USD, hourly candles backfilled from the
+  public API) and the **synthetic** products.
+
+Under the hood: **REST** endpoints backed by PK lookups (`/api/ticker/{p}`,
+`/api/orderbook/{p}`) and log scans (`/api/trades/{p}`, `/api/candles/{p}`),
+plus **WebSocket** streams (`/api/ws/trades/{p}`, `/api/ws/orderbook/{p}`) off
+Fluss logs and tables. A built-in producer feeds synthetic market data by
+default (`SERVING_FEED=coinbase` switches the live trade feed to Coinbase).
 Details in [`serving/README.md`](serving/README.md).
 
 Plus standalone scripts: [`examples/log_table_quickstart.py`](examples/log_table_quickstart.py)
