@@ -71,6 +71,15 @@
     background: var(--panel-2);
     border-color: var(--border);
   }
+  .source-pill {
+    display: flex; align-items: center; gap: 7px;
+    font-size: 12px; font-weight: 700; letter-spacing: 0.4px;
+    padding: 6px 13px; border-radius: 999px; border: 1px solid var(--border);
+    color: var(--muted); white-space: nowrap;
+  }
+  .source-pill .pdot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .source-pill.synthetic { color: #f4c430; border-color: rgba(244,196,48,0.5); background: rgba(244,196,48,0.10); }
+  .source-pill.real { color: #26a69a; border-color: rgba(38,166,154,0.5); background: rgba(38,166,154,0.12); }
   .spacer { flex: 1; }
   select {
     background: var(--panel-2);
@@ -218,6 +227,7 @@
     <a href="/charts">Charts</a>
   </nav>
   <div class="spacer"></div>
+  <span class="source-pill" id="source-pill"><span class="pdot"></span><span id="source-text">data</span></span>
   <select id="product" aria-label="Select product"></select>
   <div class="status">
     <span class="dot" id="dot"></span>
@@ -274,6 +284,8 @@ const MAX_TAPE = 60;
 
 const els = {
   product: document.getElementById("product"),
+  sourcePill: document.getElementById("source-pill"),
+  sourceText: document.getElementById("source-text"),
   dot: document.getElementById("dot"),
   statusText: document.getElementById("status-text"),
   last_price: document.getElementById("last_price"),
@@ -286,11 +298,18 @@ const els = {
 };
 
 let currentProduct = null;
+let productKinds = {};
 let ws = null;
 let tickerTimer = null;
 let sparkPoints = [];
 let prevLast = null;
 let tradeCount = 0;
+
+function updateSourcePill(p) {
+  const kind = productKinds[p] === "real" ? "real" : "synthetic";
+  els.sourcePill.className = "source-pill " + kind;
+  els.sourceText.textContent = kind === "real" ? "LIVE · COINBASE" : "SIMULATED DATA";
+}
 
 function fmt(n, dp = 2) {
   if (n === null || n === undefined || Number.isNaN(n)) return "--";
@@ -318,15 +337,24 @@ async function loadProducts() {
   try {
     const res = await fetch("/api/products");
     const data = await res.json();
-    const products = data.products || [];
+    productKinds = data.kinds || {};
+    const ids = data.products || [];
     els.product.innerHTML = "";
-    products.forEach((p) => {
-      const opt = document.createElement("option");
-      opt.value = p;
-      opt.textContent = p;
-      els.product.appendChild(opt);
-    });
-    if (products.length) selectProduct(products[0]);
+    let first = null;
+    for (const [kind, label] of [["real", "Real · Coinbase"], ["synthetic", "Synthetic"]]) {
+      const list = ids.filter((p) => (productKinds[p] || "synthetic") === kind);
+      if (!list.length) continue;
+      const og = document.createElement("optgroup");
+      og.label = label;
+      list.forEach((p) => {
+        const opt = document.createElement("option");
+        opt.value = p; opt.textContent = p;
+        og.appendChild(opt);
+        if (!first) first = p;
+      });
+      els.product.appendChild(og);
+    }
+    if (first) selectProduct(first);
   } catch (e) {
     setStatus("down");
   }
@@ -335,6 +363,7 @@ async function loadProducts() {
 function selectProduct(p) {
   if (p === currentProduct) return;
   currentProduct = p;
+  updateSourcePill(p);
   sparkPoints = [];
   prevLast = null;
   tradeCount = 0;

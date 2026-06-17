@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -288,6 +289,16 @@ async def lifespan(app: FastAPI):
     app.state.ticker_lookuper = ticker_table.new_lookup().create_lookuper()
     app.state.orderbook_lookuper = orderbook_table.new_lookup().create_lookuper()
 
+    # Data-source map for the dashboards: the synthetic feed products are
+    # "synthetic"; if the all-tickers firehose is on, every discovered Coinbase
+    # product is "real". This is what makes the UI's synthetic-vs-real labelling
+    # authoritative (the frontend never has to guess).
+    feed_real = feed in ("coinbase", "coinbase-tickers")
+    product_kinds: dict[str, str] = {p: ("real" if feed_real else "synthetic") for p in products}
+    app.state.ingest_all_tickers = os.environ.get(
+        "SERVING_INGEST_ALL_TICKERS", ""
+    ).strip().lower() in ("1", "true", "yes", "on")
+
     # Seed the candle history once (real Coinbase backfill + synthetic sim) if
     # the table is empty. On a restart against a live cluster the data persists,
     # so we skip re-seeding.
@@ -311,13 +322,36 @@ async def lifespan(app: FastAPI):
     )
     app.state.producer_task = producer_task
 
+    # Optional firehose: ingest EVERY live Coinbase ticker into serving_ticker,
+    # alongside whatever the main feed is doing. Opt-in (needs internet) so the
+    # offline synthetic default keeps working.
+    ticker_task = None
+    if app.state.ingest_all_tickers:
+        try:
+            all_real = await asyncio.to_thread(producer.fetch_all_coinbase_products)
+        except Exception as exc:  # noqa: BLE001 -- network optional
+            all_real = []
+            print(f"[tickers] firehose discovery failed: {exc}")
+        if all_real:
+            for pid in all_real:
+                product_kinds[pid] = "real"
+            print(f"[tickers] firehose: streaming {len(all_real)} Coinbase tickers")
+            ticker_task = asyncio.create_task(
+                producer.run_coinbase_ticker_feed(conn, all_real, stop_event=stop_event),
+                name="serving-ticker-firehose",
+            )
+    app.state.ticker_task = ticker_task
+    app.state.product_kinds = product_kinds
+
     try:
         yield
     finally:
         stop_event.set()
-        producer_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError, Exception):
-            await producer_task
+        for task in (producer_task, ticker_task):
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
         conn.close()  # sync
 
 
@@ -364,18 +398,31 @@ async def charts_page() -> FileResponse:
 
 @app.get("/api/health")
 async def health() -> dict[str, Any]:
-    """Liveness probe plus the configured bootstrap and product universe."""
+    """Liveness probe plus feed/data-source context for the dashboards."""
     return {
         "status": "ok",
         "bootstrap": getattr(app.state, "bootstrap", producer.get_bootstrap()),
+        "feed": getattr(app.state, "feed", producer.get_feed()),
+        "ingest_all_tickers": bool(getattr(app.state, "ingest_all_tickers", False)),
         "products": list(getattr(app.state, "products", producer.get_products())),
     }
 
 
 @app.get("/api/products")
 async def products() -> dict[str, Any]:
-    """Return the product universe served by the producer."""
-    return {"products": list(getattr(app.state, "products", producer.get_products()))}
+    """Return the live-ticker product universe and each product's data source.
+
+    ``kinds`` maps each product id to ``"synthetic"`` or ``"real"`` so the
+    dashboards can label the data source authoritatively instead of guessing.
+    """
+    kinds = dict(getattr(app.state, "product_kinds", {}))
+    if not kinds:
+        kinds = {p: "synthetic" for p in getattr(app.state, "products", producer.get_products())}
+    return {
+        "products": sorted(kinds),
+        "kinds": kinds,
+        "feed": getattr(app.state, "feed", producer.get_feed()),
+    }
 
 
 @app.get("/api/ticker/{product}")

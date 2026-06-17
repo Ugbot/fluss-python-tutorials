@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 import random
@@ -703,6 +704,140 @@ async def run_coinbase_feed(
 
 
 # --------------------------------------------------------------------------- #
+# Coinbase "all tickers" firehose: every live product's ticker into Fluss.
+# --------------------------------------------------------------------------- #
+
+
+def fetch_all_coinbase_products(quote: str | None = None) -> list[str]:
+    """Return every live, tradable Coinbase product id (optionally one quote ccy).
+
+    Hits the public ``GET /products`` REST endpoint and keeps only products that
+    are online and not trading-disabled. Set ``quote`` (e.g. ``"USD"``) to narrow
+    the universe; ``None`` returns them all (hundreds of tickers).
+    """
+    import requests
+
+    resp = requests.get(f"{COINBASE_REST_URL}/products", timeout=15)
+    resp.raise_for_status()
+    out: list[str] = []
+    for p in resp.json():
+        if p.get("status") != "online" or p.get("trading_disabled"):
+            continue
+        if quote and p.get("quote_currency") != quote:
+            continue
+        pid = p.get("id")
+        if pid:
+            out.append(pid)
+    return sorted(out)
+
+
+async def run_coinbase_ticker_feed(
+    conn: "fluss.FlussConnection",
+    products: Iterable[str] | None = None,
+    *,
+    stop_event: asyncio.Event | None = None,
+    recv_timeout_s: float = 10.0,
+    flush_interval_s: float = 0.5,
+) -> None:
+    """Subscribe to the Coinbase ``ticker`` channel for ALL products and upsert
+    each into ``serving_ticker`` -- so every live ticker lands in Fluss.
+
+    Updates are coalesced per product and flushed on a short timer to keep the
+    write rate sane across hundreds of fast-moving products. Reconnects on any
+    transport error so the firehose survives drops.
+    """
+    import websocket
+
+    products = list(products) if products is not None else fetch_all_coinbase_products()
+    ticker_table = await conn.get_table(TICKER_PATH)
+    writer = ticker_table.new_upsert().create_writer()
+
+    pending: dict[str, dict] = {}
+    last_flush = time.perf_counter()
+
+    def _subscribe(ws) -> None:
+        # Chunk the (possibly several-hundred) product ids into modest frames.
+        for i in range(0, len(products), 50):
+            ws.send(
+                json.dumps(
+                    {
+                        "type": "subscribe",
+                        "product_ids": products[i : i + 50],
+                        "channels": ["ticker"],
+                    }
+                )
+            )
+
+    async def _flush() -> None:
+        nonlocal last_flush
+        if pending:
+            for row in pending.values():
+                writer.upsert(row)
+            await writer.flush()
+            pending.clear()
+        last_flush = time.perf_counter()
+
+    try:
+        while stop_event is None or not stop_event.is_set():
+            ws = None
+            try:
+                ws = await asyncio.to_thread(
+                    websocket.create_connection, COINBASE_WS_URL, timeout=recv_timeout_s
+                )
+                ws.settimeout(recv_timeout_s)
+                _subscribe(ws)
+
+                while stop_event is None or not stop_event.is_set():
+                    try:
+                        raw = await asyncio.to_thread(ws.recv)
+                    except Exception:  # noqa: BLE001 -- recv timeout / drop
+                        await _flush()
+                        break
+                    if not raw:
+                        continue
+                    try:
+                        msg = json.loads(raw)
+                    except (ValueError, TypeError):
+                        continue
+                    if msg.get("type") != "ticker":
+                        continue  # skip "subscriptions" confirmations
+                    pid = msg.get("product_id")
+                    if not pid:
+                        continue
+
+                    def _f(value) -> float:
+                        try:
+                            return float(value)
+                        except (TypeError, ValueError):
+                            return 0.0
+
+                    pending[pid] = {
+                        "product_id": pid,
+                        "last_price": _f(msg.get("price")),
+                        "best_bid": _f(msg.get("best_bid")),
+                        "best_ask": _f(msg.get("best_ask")),
+                        "volume": _f(msg.get("volume_24h")),
+                        "last_ts": _parse_coinbase_ts(msg.get("time")),
+                    }
+                    if time.perf_counter() - last_flush >= flush_interval_s:
+                        await _flush()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 -- reconnect on any feed error
+                await asyncio.sleep(2.0)
+            finally:
+                if ws is not None:
+                    try:
+                        await asyncio.to_thread(ws.close)
+                    except Exception:  # noqa: BLE001
+                        pass
+    except asyncio.CancelledError:
+        with contextlib.suppress(Exception):
+            await _flush()
+        raise
+
+
+# --------------------------------------------------------------------------- #
 # Feed selection / task factory used by the FastAPI app.
 # --------------------------------------------------------------------------- #
 
@@ -720,8 +855,13 @@ def make_feed_task(
     back to the synthetic feed so deployments without internet keep working.
     """
     feed = (feed or get_feed()).lower()
-    product_list = list(products) if products is not None else get_products()
 
+    if feed == "coinbase-tickers":
+        # Firehose: ALL Coinbase products' tickers (ignores the product list).
+        ticker_products = list(products) if products is not None else None
+        return run_coinbase_ticker_feed(conn, ticker_products, stop_event=stop_event)
+
+    product_list = list(products) if products is not None else get_products()
     if feed == "coinbase":
         return run_coinbase_feed(conn, product_list, stop_event=stop_event)
     return run_synthetic_feed(conn, product_list, stop_event=stop_event)
@@ -732,17 +872,15 @@ def make_feed_task(
 # --------------------------------------------------------------------------- #
 
 
-async def _main_async(feed: str, duration: float, products: list[str]) -> None:
+async def _main_async(feed: str, duration: float, products: list[str] | None) -> None:
     """Connect, ensure tables and run the chosen feed for ``duration`` seconds."""
     print(f"Connecting to Fluss at {get_bootstrap()} ...")
     conn = await connect_with_retry()
     admin = conn.get_admin()  # sync
     try:
         await ensure_tables(admin, recreate=True)
-        print(
-            f"Tables ready. Running '{feed}' feed for {duration:.0f}s "
-            f"over products {products} ..."
-        )
+        scope = "ALL live Coinbase tickers" if products is None else f"products {products}"
+        print(f"Tables ready. Running '{feed}' feed for {duration:.0f}s over {scope} ...")
         stop_event = asyncio.Event()
         task = asyncio.create_task(
             make_feed_task(conn, feed=feed, products=products, stop_event=stop_event)
@@ -766,9 +904,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Fluss serving-layer feed producer.")
     parser.add_argument(
         "--feed",
-        choices=("synthetic", "coinbase"),
+        choices=("synthetic", "coinbase", "coinbase-tickers"),
         default=get_feed(),
-        help="Feed to run (default from SERVING_FEED, else 'synthetic').",
+        help=(
+            "Feed to run (default from SERVING_FEED, else 'synthetic'). "
+            "'coinbase-tickers' streams every live Coinbase ticker into Fluss."
+        ),
     )
     parser.add_argument(
         "--duration",
@@ -785,6 +926,8 @@ def main() -> None:
 
     if args.products.strip():
         products = [p.strip() for p in args.products.split(",") if p.strip()]
+    elif args.feed == "coinbase-tickers":
+        products = None  # None -> discover and stream ALL live Coinbase tickers
     elif args.feed == "coinbase":
         products = ["BTC-USD", "ETH-USD"]
     else:

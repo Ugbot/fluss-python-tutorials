@@ -29,6 +29,22 @@ The **synthetic feed is the default** and needs no internet access. The candle
 history backfill from Coinbase is best-effort: if there's no internet, the real
 products are simply skipped and the synthetic history still works.
 
+Every page shows a prominent **data-source pill** — amber **SIMULATED DATA** for
+synthetic products, green **LIVE · COINBASE** for real ones — and the product
+pickers are grouped into *Real · Coinbase* vs *Synthetic*, so it's always
+obvious which data you're looking at. The backend is the source of truth:
+`/api/products` returns a `kinds` map (`product → "synthetic" | "real"`).
+
+### All Coinbase tickers → Fluss
+
+Set `SERVING_INGEST_ALL_TICKERS=1` to additionally run a **ticker firehose**:
+the app discovers *every* live Coinbase product (`GET /products`, ~500+) and
+subscribes to the `ticker` channel for all of them, upserting each into
+`serving_ticker`. Those products then appear in the dashboards under
+*Real · Coinbase*. It runs alongside whatever `SERVING_FEED` is set to, and is
+opt-in (needs internet) so the offline synthetic default keeps working. You can
+also run it standalone: `python -m serving.producer --feed coinbase-tickers`.
+
 ## Serving contract
 
 Database `fluss`, three tables owned by this service:
@@ -115,6 +131,7 @@ All timestamps in JSON are ISO 8601 strings (`ts.isoformat()`).
 | `SERVING_FEED` | `synthetic` | `synthetic` (default, offline) or `coinbase` (live, needs internet). |
 | `SERVING_PRODUCTS` | `ACME,GLOBEX,INITECH` | Synthetic product universe (trades, ticker, order book, candle history). |
 | `SERVING_REAL_PRODUCTS` | `BTC-USD,ETH-USD` | Real products whose hourly candle history is backfilled from Coinbase for the charts page. |
+| `SERVING_INGEST_ALL_TICKERS` | `0` | When truthy, also stream **every** live Coinbase ticker into `serving_ticker` (needs internet). |
 
 ## Running in the compose stack
 
@@ -144,5 +161,6 @@ Or feed Fluss without the API, for a fixed duration:
 ```bash
 python -m serving.producer --feed synthetic --duration 30
 python -m serving.producer --feed coinbase  --duration 60 --products BTC-USD,ETH-USD
+python -m serving.producer --feed coinbase-tickers --duration 60   # ALL live Coinbase tickers
 # equivalently: python serving/producer.py --feed synthetic --duration 30
 ```
