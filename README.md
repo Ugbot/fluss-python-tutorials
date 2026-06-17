@@ -54,8 +54,12 @@ flowchart LR
         T2[09 · Machine Learning]
         T3[10 · Real-time app]
     end
+    subgraph R["Real-world data · Coinbase"]
+        R1[11 · REST ingest] --> R2[12 · Live stream] --> R3[13 · Analytics + ML]
+    end
     D --> E
     G --> T1 & T2 & T3
+    T3 --> R1
 ```
 
 | # | Notebook | You'll learn |
@@ -74,6 +78,12 @@ flowchart LR
 | 08 | [`08_track_data_operations.ipynb`](notebooks/08_track_data_operations.ipynb) | **Data Ops:** a bronze → silver → gold medallion pipeline |
 | 09 | [`09_track_machine_learning.ipynb`](notebooks/09_track_machine_learning.ipynb) | **ML Ops:** Fluss as a feature store + scikit-learn training & inference |
 | 10 | [`10_track_general_realtime_app.ipynb`](notebooks/10_track_general_realtime_app.ipynb) | **Real-time app:** a live leaderboard |
+| | **Real-world data — live Coinbase market data** | |
+| 11 | [`11_coinbase_rest_ingest.ipynb`](notebooks/11_coinbase_rest_ingest.ipynb) | Ingest real OHLCV candles from the Coinbase REST API, then analyze & chart |
+| 12 | [`12_coinbase_streaming.ipynb`](notebooks/12_coinbase_streaming.ipynb) | Stream **live trades** from the Coinbase WebSocket feed into Fluss |
+| 13 | [`13_coinbase_analytics_ml.ipynb`](notebooks/13_coinbase_analytics_ml.ipynb) | Crypto analytics + an ML price-direction model on real candles |
+
+> 💡 Notebooks 11–13 hit the **live Coinbase public API** (no key required) — they need an internet connection and their results vary with the market.
 
 Plus standalone scripts: [`examples/log_table_quickstart.py`](examples/log_table_quickstart.py)
 and [`examples/pk_table_quickstart.py`](examples/pk_table_quickstart.py); a prose
